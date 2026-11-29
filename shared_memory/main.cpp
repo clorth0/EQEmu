@@ -28,6 +28,7 @@
 #include "common/platform.h"
 #include "common/rulesys.h"
 #include "common/shareddb.h"
+#include "common/skill_caps.h"
 #include "common/strings.h"
 #include "common/zone_store.h"
 
@@ -225,6 +226,19 @@ int main(int argc, char **argv)
 		LogInfo("Loading spells");
 		try {
 			LoadSpells(&content_db, hotfix_name);
+		} catch (std::exception &ex) {
+			LogError("{}", ex.what());
+			return 1;
+		}
+	}
+
+	if (load_all) {
+		LogInfo("Loading skill caps");
+		try {
+			if (!SkillCaps::SaveSharedMemory(content_db, shared_mem_directory)) {
+				LogError("Failed to write skill caps shared memory");
+				return 1;
+			}
 		} catch (std::exception &ex) {
 			LogError("{}", ex.what());
 			return 1;
