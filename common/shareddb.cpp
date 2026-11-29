@@ -894,8 +894,18 @@ void SharedDatabase::ClearOldRecastTimestamps(uint32 char_id)
 
 void SharedDatabase::GetItemsCount(int32& item_count, uint32& max_id)
 {
-	max_id     = ItemsRepository::GetMaxId(*this);
-	item_count = ItemsRepository::Count(*this);
+	// One scan covers both the row count and the highest id. Two separate
+	// statements made shared_memory walk `items` twice before the real load.
+	auto results = QueryDatabase("SELECT COUNT(*), COALESCE(MAX(`id`), 0) FROM `items`");
+	if (!results.Success() || !results.RowCount() || !results.begin()[0]) {
+		item_count = 0;
+		max_id = 0;
+		return;
+	}
+
+	auto &row = results.begin();
+	item_count = Strings::ToInt(row[0]);
+	max_id = row[1] ? Strings::ToUnsignedInt(row[1]) : 0;
 }
 
 bool SharedDatabase::LoadItems(const std::string &prefix) {
@@ -910,6 +920,9 @@ bool SharedDatabase::LoadItems(const std::string &prefix) {
 		items_hash = std::make_unique<EQ::FixedMemoryHashSet<EQ::ItemData>>(static_cast<uint8*>(items_mmf->Get()), items_mmf->Size());
 		mutex.Unlock();
 
+		// The hash header stores the count shared_memory sized the file with.
+		// Zone boot used to SELECT COUNT(*) again just to fill this log number.
+		m_shared_items_count = static_cast<uint32>(items_hash->max_size());
 		LogInfo("Loaded [{}] items via shared memory", Strings::Commify(m_shared_items_count));
 	} catch(std::exception& ex) {
 		LogError("Error Loading Items: {}", ex.what());
@@ -963,13 +976,7 @@ void SharedDatabase::LoadItems(void *data, uint32 size, int32 items, uint32 max_
 
 	EQ::ItemData item;
 
-	const auto& l = ItemsRepository::All(*this);
-
-	if (l.empty()) {
-		return;
-	}
-
-	for (const auto& e : l) {
+	ItemsRepository::ForEach(*this, [&](const ItemsRepository::Items &e) {
 		memset(&item, 0, sizeof(EQ::ItemData));
 
 		// Unique Identifier
@@ -1246,9 +1253,9 @@ void SharedDatabase::LoadItems(void *data, uint32 size, int32 items, uint32 max_
 			hash.insert(item.ID, item);
 		} catch (std::exception &ex) {
 			LogError("Database::LoadItems: {}", ex.what());
-			break;
+			return;
 		}
-	}
+	});
 }
 
 const EQ::ItemData *SharedDatabase::GetItem(uint32 id) const
@@ -1646,6 +1653,15 @@ bool SharedDatabase::LoadSpells(const std::string &prefix, int32 *records, const
 		*sp = reinterpret_cast<const SPDat_Spell_Struct*>(static_cast<char*>(spells_mmf->Get()) + 4);
 		mutex.Unlock();
 
+		// shared_memory appends the loaded row count after the spell array.
+		// Older files only have the max-id header; those still fall back to COUNT(*).
+		const size_t payload = sizeof(uint32) + static_cast<size_t>(*records) * sizeof(SPDat_Spell_Struct);
+		if (*records > 0 && spells_mmf->Size() >= payload + sizeof(uint32)) {
+			m_shared_spells_count = *reinterpret_cast<uint32 *>(static_cast<char *>(spells_mmf->Get()) + payload);
+		} else if (m_shared_spells_count == 0) {
+			m_shared_spells_count = GetSpellsCount();
+		}
+
 		LogInfo("Loaded [{}] spells via shared memory", Strings::Commify(m_shared_spells_count));
 	}
 	catch(std::exception& ex) {
@@ -1830,6 +1846,12 @@ void SharedDatabase::LoadSpells(void *data, int max_spells) {
 	}
 
 	LoadDamageShieldTypes(sp);
+
+	// Trailer: number of rows actually stored. The spell array itself is unchanged.
+	auto *tail = reinterpret_cast<uint32 *>(
+		static_cast<char *>(data) + sizeof(uint32) + static_cast<size_t>(max_spells) * sizeof(SPDat_Spell_Struct)
+	);
+	*tail = static_cast<uint32>(counter);
 }
 
 void SharedDatabase::LoadCharacterInspectMessage(uint32 character_id, InspectMessage_Struct* s)

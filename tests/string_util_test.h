@@ -30,6 +30,7 @@ public:
 		TEST_ADD(StringUtilTest::SplitStringTest);
 		TEST_ADD(StringUtilTest::TestIsFloat);
 		TEST_ADD(StringUtilTest::TestIsNumber);
+		TEST_ADD(StringUtilTest::TestCStringNumericParsers);
 	}
 
 	~StringUtilTest() {
@@ -131,5 +132,21 @@ public:
 		TEST_ASSERT_EQUALS(Strings::IsNumber("18446744073709551616f"), false); // 64
 		TEST_ASSERT_EQUALS(Strings::IsNumber("18446744073709551616.0"), false); // 64
 		TEST_ASSERT_EQUALS(Strings::IsNumber("18446744073709551616.0f"), false); // 64
+	}
+
+	void TestCStringNumericParsers() {
+		TEST_ASSERT_EQUALS(Strings::ToInt("42"), 42);
+		TEST_ASSERT_EQUALS(Strings::ToInt(static_cast<const char *>("42")), 42);
+		TEST_ASSERT_EQUALS(Strings::ToInt("-7"), -7);
+		TEST_ASSERT_EQUALS(Strings::ToInt(""), 0);
+		TEST_ASSERT_EQUALS(Strings::ToInt("-"), 0);
+		TEST_ASSERT_EQUALS(Strings::ToInt("12abc"), 0);
+		TEST_ASSERT_EQUALS(Strings::ToInt(static_cast<const char *>(nullptr)), 0);
+		TEST_ASSERT_EQUALS(Strings::ToInt("2147483648"), 0);
+		TEST_ASSERT_EQUALS(Strings::ToUnsignedInt("16"), 16u);
+		TEST_ASSERT_EQUALS(Strings::ToUnsignedInt("12abc"), 0u);
+		TEST_ASSERT_EQUALS(Strings::ToFloat("1.5"), 1.5f);
+		TEST_ASSERT_EQUALS(Strings::ToFloat("nope"), 0.0f);
+		TEST_ASSERT_EQUALS(Strings::ToFloat(""), 0.0f);
 	}
 };

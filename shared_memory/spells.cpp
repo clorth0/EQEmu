@@ -31,7 +31,9 @@ void LoadSpells(SharedDatabase *database, const std::string &prefix) {
 		EQ_EXCEPT("Shared Memory", "Unable to get any spells from the database.");
 	}
 
-	uint32 size = records * sizeof(SPDat_Spell_Struct) + sizeof(uint32);
+	// +2 uint32: max-id header, and a trailing loaded-row count so zone boot
+	// does not SELECT COUNT(*) FROM spells_new.
+	uint32 size = records * sizeof(SPDat_Spell_Struct) + sizeof(uint32) * 2;
 
 	auto Config = EQEmuConfig::get();
 	std::string file_name = Config->SharedMemDir + prefix + std::string("spells");

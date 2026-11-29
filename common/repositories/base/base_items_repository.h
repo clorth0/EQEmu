@@ -32,6 +32,7 @@
 #include "common/strings.h"
 
 #include <ctime>
+#include <utility>
 
 class BaseItemsRepository {
 public:
@@ -2508,18 +2509,17 @@ public:
 		return (results.Success() ? results.RowsAffected() : 0);
 	}
 
-	static std::vector<Items> All(Database& db)
+	// Walks items one row at a time. Shared-memory loading uses this so it does
+	// not keep 145k string-bearing Items alive next to the mapped hash set.
+	template <typename Fn>
+	static void ForEach(Database& db, Fn&& fn)
 	{
-		std::vector<Items> all_entries;
-
 		auto results = db.QueryDatabase(
 			fmt::format(
 				"{}",
 				BaseSelect()
 			)
 		);
-
-		all_entries.reserve(results.RowCount());
 
 		for (auto row = results.begin(); row != results.end(); ++row) {
 			Items e{};
@@ -2810,9 +2810,16 @@ public:
 			e.UNK241              = row[283] ? static_cast<int32_t>(atoi(row[283])) : 0;
 			e.epicitem            = row[284] ? static_cast<int32_t>(atoi(row[284])) : 0;
 
-			all_entries.push_back(e);
+			fn(e);
 		}
+	}
 
+	static std::vector<Items> All(Database& db)
+	{
+		std::vector<Items> all_entries;
+		ForEach(db, [&](Items &e) {
+			all_entries.push_back(std::move(e));
+		});
 		return all_entries;
 	}
 

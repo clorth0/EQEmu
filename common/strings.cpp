@@ -22,9 +22,12 @@
 #include "fmt/format.h"
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
+#include <limits>
 #include <iostream>
 #include <random>
 #include <sstream>
@@ -758,16 +761,37 @@ bool Strings::ToBool(const std::string& bool_string)
 // fails to cast to a number
 int Strings::ToInt(const std::string &s, int fallback)
 {
-	if (!Strings::IsNumber(s)) {
+	return Strings::ToInt(s.c_str(), fallback);
+}
+
+int Strings::ToInt(const char *s, int fallback)
+{
+	// Same acceptance rule as IsNumber + stoi: optional leading '-', then digits
+	// only. Empty, "-", trailing junk, and out-of-range values return fallback.
+	// A null pointer (a NULL SQL field) also returns fallback.
+	if (!s || !*s) {
 		return fallback;
 	}
 
-	try {
-		return std::stoi(s);
+	const char *p = s;
+	if (*p == '-') {
+		++p;
 	}
-	catch (std::exception &) {
+	if (!*p) {
 		return fallback;
 	}
+	for (const char *c = p; *c; ++c) {
+		if (std::isdigit(static_cast<unsigned char>(*c)) == 0) {
+			return fallback;
+		}
+	}
+
+	int value = 0;
+	const auto result = std::from_chars(s, s + std::strlen(s), value);
+	if (result.ec != std::errc{} || result.ptr != s + std::strlen(s)) {
+		return fallback;
+	}
+	return value;
 }
 
 int64 Strings::ToBigInt(const std::string &s, int64 fallback)
@@ -786,16 +810,36 @@ int64 Strings::ToBigInt(const std::string &s, int64 fallback)
 
 uint32 Strings::ToUnsignedInt(const std::string &s, uint32 fallback)
 {
-	if (!Strings::IsNumber(s)) {
+	return Strings::ToUnsignedInt(s.c_str(), fallback);
+}
+
+uint32 Strings::ToUnsignedInt(const char *s, uint32 fallback)
+{
+	// Match IsNumber + stoul, including a leading '-' (strtoul wraps) and the
+	// narrowing conversion back to uint32.
+	if (!s || !*s) {
 		return fallback;
+	}
+	const char *p = s;
+	if (*p == '-') {
+		++p;
+	}
+	if (!*p) {
+		return fallback;
+	}
+	for (const char *c = p; *c; ++c) {
+		if (std::isdigit(static_cast<unsigned char>(*c)) == 0) {
+			return fallback;
+		}
 	}
 
-	try {
-		return std::stoul(s);
-	}
-	catch (std::exception &) {
+	errno = 0;
+	char *end = nullptr;
+	const unsigned long value = std::strtoul(s, &end, 10);
+	if (end == s || (end && *end != '\0') || errno == ERANGE) {
 		return fallback;
 	}
+	return static_cast<uint32>(value);
 }
 
 uint64 Strings::ToUnsignedBigInt(const std::string &s, uint64 fallback)
@@ -814,16 +858,21 @@ uint64 Strings::ToUnsignedBigInt(const std::string &s, uint64 fallback)
 
 float Strings::ToFloat(const std::string &s, float fallback)
 {
-	if (!Strings::IsFloat(s)) {
-		return fallback;
-	}
+	return Strings::ToFloat(s.c_str(), fallback);
+}
 
-	try {
-		return std::stof(s);
-	}
-	catch (std::exception &) {
+float Strings::ToFloat(const char *s, float fallback)
+{
+	if (!s || !*s) {
 		return fallback;
 	}
+	errno = 0;
+	char *end = nullptr;
+	const float value = std::strtof(s, &end);
+	if (end == s || (end && *end != '\0') || errno == ERANGE) {
+		return fallback;
+	}
+	return value;
 }
 
 std::string Strings::RemoveNumbers(std::string s)
