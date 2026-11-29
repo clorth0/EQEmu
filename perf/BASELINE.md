@@ -115,7 +115,7 @@ Query totals come from `performance_schema.events_statements_summary_by_digest`.
 
 `./perf/run.sh compare` exited 0 on these two files. Policy constants live in `perf/harness.py` (`VARIANCE_POLICY`) and are copied into each JSON.
 
-Shared memory files after `shared_memory`: `items` 184MB, `spells` 45MB. A warm `shared_memory` run finished in about 3 seconds. Zone RSS stays below those file sizes, so idle zones do not fault in every item page.
+Shared memory files after `shared_memory`: `items` 184MB, `spells` 45MB. A warm `shared_memory` run finished in about 3 seconds. Zone RSS stays below those file sizes, so idle zones do not fault in every item page. Those sizes are from this baseline run. A full `shared_memory` run now also writes `shared/skill_caps` ([PR #13](https://github.com/clorth0/EQEmu/pull/13)). This file does not record that file's size.
 
 ### Supplemental: `poknowledge` with `idle_when_empty=0`
 
@@ -157,15 +157,19 @@ Heaptrack (LD_PRELOAD of a `poknowledge` boot, `perf/captures/heap-boot-poknowle
 
 Idle window after boot is a handful of statements and under 3 ms. Steady-state query cost with zero clients is negligible next to boot.
 
+The `COUNT(*)` rows and the full `skill_caps` read in this table are from the baseline capture. [PR #13](https://github.com/clorth0/EQEmu/pull/13) removed both from zone boot. The merchant list query was measured again there and left in place.
+
 ## Ranked candidates
 
-Estimates are from these traces only. "Size" is how much server code would have to change later. Nothing here was implemented.
+Estimates are from these traces only. "Size" is how much server code would have to change later. This baseline did not apply any of them.
 
-1. **Stop reloading `skill_caps` into a per-zone `std::map`.** Every zone boot reads 58,359 rows (~12 ms, full scan even though `level_skill_cap` exists, because the query has no `WHERE`) and allocates 58,359 map nodes (3.27MB). Items and spells already use shared memory. Putting skill caps in the same files removes the query and the map from every zone process. Impact: about 12 ms and 3.3MB per zone, times the number of zone processes. Risk: skill caps feed combat rolls. A bad cache returns the wrong cap. The load must stay byte-for-byte the same values. Size: medium (shared-memory writer + `SkillCaps::LoadSkillCaps`).
+[PR #13](https://github.com/clorth0/EQEmu/pull/13) later shipped items streaming, the zone-boot `COUNT(*)` removal, and skill caps in shared memory. It measured the merchant `IN`/join and the NPC bulk `IN` and did not keep either. The numbers and the ledger from that PR are in the next section. Items 1 and 2 below shipped. Item 3 is the merchant query, which was declined.
 
-2. **Drop the boot-time `COUNT(*)` on `items` and `spells_new`.** `GetItemsCount` / `GetSpellsCount` scan 145,149 and 40,722 rows (~10 ms and ~16 ms) only to size structures that `shared_memory` already wrote. The counts can live in the mapped file header. Impact: about 25 ms per zone boot. Risk: low if the header is written by the same `shared_memory` run that writes the payload. A mismatch fails the map open, which is already fatal for spells. Size: small.
+1. **Stop reloading `skill_caps` into a per-zone `std::map`.** Every zone boot reads 58,359 rows (~12 ms, full scan even though `level_skill_cap` exists, because the query has no `WHERE`) and allocates 58,359 map nodes (3.27MB). Items and spells already use shared memory. Putting skill caps in the same files removes the query and the map from every zone process. Impact: about 12 ms and 3.3MB per zone, times the number of zone processes. Risk: skill caps feed combat rolls. A bad cache returns the wrong cap. The load must stay byte-for-byte the same values. Size: medium (shared-memory writer + `SkillCaps::LoadSkillCaps`). Shipped in PR #13. A full `shared_memory` run writes `shared/skill_caps`. World and zone map that file instead of filling a per-process `std::map`. `#reload` of skill caps still reads the database.
 
-3. **Rewrite `Zone::LoadMerchants`.** The nested `IN (SELECT ...)` examined 35,346 rows and cost 11.6 ms on `poknowledge`. A join from this zone's `spawn2` to `merchantlist` should touch the merchant rows for NPCs that actually spawn here. Impact: on the order of 10 ms per city boot, more on zones with more merchants. Risk: low for combat math; the result set must stay the same or merchants change. Size: medium (one query, needs a row-for-row check).
+2. **Drop the boot-time `COUNT(*)` on `items` and `spells_new`.** `GetItemsCount` / `GetSpellsCount` scan 145,149 and 40,722 rows (~10 ms and ~16 ms) only to size structures that `shared_memory` already wrote. The counts can live in the mapped file header. Impact: about 25 ms per zone boot. Risk: low if the header is written by the same `shared_memory` run that writes the payload. A mismatch fails the map open, which is already fatal for spells. Size: small. Shipped in PR #13. The item count is the hash header. The spell count is a `uint32` after the spell array. The spell records are not moved. An old spells file with no trailer still falls back to `COUNT(*)`.
+
+3. **Rewrite `Zone::LoadMerchants`.** The nested `IN (SELECT ...)` examined 35,346 rows and cost 11.6 ms on `poknowledge`. A join from this zone's `spawn2` to `merchantlist` should touch the merchant rows for NPCs that actually spawn here. Impact: on the order of 10 ms per city boot, more on zones with more merchants. Risk: low for combat math; the result set must stay the same or merchants change. Size: medium (one query, needs a row-for-row check). Measured in PR #13 and not kept. A join returned the same rows in the same per-merchant order and still examined 35,346 rows (about 11.5 ms).
 
 4. **`faction_list_mod` lookup.** 3.8 ms, 21,707 rows examined, `no_index_used=1`, even though `faction_id_mod_name` starts with `faction_id`. The `IN (...)` list is large enough that the optimizer scans. Impact: a few milliseconds per boot. Risk: low. Size: small (query shape or a covering lookup), after confirming the plan with `EXPLAIN`.
 
@@ -178,6 +182,52 @@ Estimates are from these traces only. "Size" is how much server code would have 
 8. **Do not lengthen the 32 ms zone timer to chase idle CPU.** The timer is why `uv_timer_stop` and `epoll_pwait` show up, and why an empty zone still uses about 0.3–0.7% of one core. `idle_when_empty` already skips `Mob::Process` for `poknowledge`. Turning that flag off moved CPU from 0.47% to 0.65%. Doubling spawns left CPU at 0.50% and added about 4MB RSS. A slower timer would touch combat rounds, buff ticks, and spawn timing. Risk: high, and the measured idle CPU does not justify it. Size: tiny, which is why it is tempting. Leave it.
 
 LTO stays off in this baseline. A later run can set `EQEMU_LTO=ON` and compare boot time, idle CPU, and RSS. No LTO number is claimed here.
+
+## After this baseline ([PR #13](https://github.com/clorth0/EQEmu/pull/13))
+
+PR #13 is merged to `master`. It did not change this baseline's tables. The bootbench there was a later archive and a later tree.
+
+How it was measured: `python3 perf/harness.py bootbench --skip-build --runs 3 --zone poknowledge`. Private MariaDB 10.11.14, `innodb_buffer_pool_size=1G`, ProjectEQ archive `peq-1795827615.zip` (sha256 `6a797b44b3104afcf1075af750737bfa5d40c6936acb55ff5e5c1a0d67fe188e`). Medians of 3. Ready lines: `shared_memory` process exit, world `listener started`, zone `Zone bootup type`. Peak RSS is `VmHWM`. Query count is the MariaDB `Questions` delta minus the one `SHOW GLOBAL STATUS` used to read it. Query time is `SUM_TIMER_WAIT` from `performance_schema`. The machine was Linux 6.12.113+ x86_64, 4 vCPU, 16 GB. It is not the ARM64 Mac mini (3 GiB server / MariaDB 11.4). Query counts should carry. Times will not match that box.
+
+| | shared_memory | world | poknowledge zone |
+| --- | ---: | ---: | ---: |
+| Boot, before | 2.407 s | 0.102 s | 0.928 s |
+| Boot, after | 2.106 s | 0.081 s | 0.889 s |
+| Peak RSS, before | 947,028 KB | 33,528 KB | 135,468 KB |
+| Peak RSS, after | 673,568 KB | 28,904 KB | 132,004 KB |
+| Queries, before | 20 | 91 | 126 |
+| Queries, after | 20 | 90 | 123 |
+| SQL time, before | 1,317.6 ms | 44.8 ms | 94.0 ms |
+| SQL time, after | 1,332.0 ms | 32.6 ms | 55.6 ms |
+
+Zone SQL dropped about 38 ms because `COUNT(*)` on `items` and `spells_new` (about 15 ms and about 9 ms) and the full `skill_caps` read (about 12 ms) are gone. World dropped the same `skill_caps` read (about 12 ms) and about 4 MB. `shared_memory` is about 0.3 s faster and about 267 MB lighter. Its SQL time did not drop. It still selects all 145,187 items (about 1.05 s) and now also reads `skill_caps` once (about 12 ms) so zones do not.
+
+What shipped:
+
+1. **Boot benchmark** (`perf/harness.py`). Repeats `shared_memory`, world, and one zone and writes medians.
+2. **Stream items.** `ItemsRepository::ForEach` does not keep 145k string-bearing item structs alive next to the mapped hash. `Strings::ToInt`, `ToUnsignedInt`, and `ToFloat` accept `const char *`, so spell loading does not build a `std::string` per column.
+3. **Counts come from the shared-memory file.** Item count is the hash header. Spell count is a `uint32` appended after the spell array. The spell records are not moved. An old file without the trailer still falls back to `COUNT(*)`.
+4. **Skill caps are a shared-memory table.** A full `shared_memory` run writes `shared/skill_caps`. World and zone map that file instead of selecting 58,359 rows into a `std::map`. `#reload` of skill caps still reads the database.
+
+`shared/items` sha256 matches the pre-change file: `c05c995c56c97909e2acd8df668e7aba5515765fbbeb14c8a229d2981cda1f51`. Spell records match the pre-change image. The spells file is 4 bytes longer. The trailer value is 40,722. The zone log on that run said `Loaded [40,722] spells` and `Loaded [145,187] items`.
+
+The spell array layout did not change. The file is `[uint32 max_id_plus_one][SPDat records]`, and the new file adds one `uint32` row count after that array. `SPDAT_RECORDS` is still the header value (max id + 1), not the trailer. Spell lookups do not read the trailer. A zone started against a leftover spells file from before this change still loads the old layout, and the row count comes from `COUNT(*)`. The zone does not shift spell records. Whether `shared_memory` runs before world and zone on a given boot is the deployment's choice. This tree does not start it from world or zone.
+
+### Ledger (measured, not shipped)
+
+Copied from the PR #13 body. These were measured on that bootbench and not kept.
+
+| Idea | Measured on this boot | Status |
+| --- | --- | --- |
+| Merchant list nested `IN` | 11.3 ms, 35,346 rows examined, 10,932 sent on poknowledge. A join returned the same rows in the same per-merchant order and still examined 35,346 rows (~11.5 ms). | Not kept. No win once the plan is stable. |
+| NPC type bulk `IN` | 81.5 ms / 69,128 rows on the first boots while stats were cold; 3.6 ms / 2,126 rows after the optimizer settled. | Not changed. The plan is already an index lookup once stats exist. |
+| `faction_list_mod` `IN` of every faction id | 3.6 ms, 21,707 examined, 9,801 sent | Not done. Small next to the wins above. |
+| `zone` table read three times | ~5 ms in the zone, ~7 ms in world | Not done. Later reads may be intentional refreshes after rules. |
+| Raycast mesh build | ~28% of zone-boot samples (`NodeAABB::split`) | Not done. Line of sight and pathing. |
+| Perl quest startup | Not the top of this boot profile | Not done. Quest scripts are gameplay. |
+| Lengthen the 32 ms zone timer | Idle CPU was already under 1% in PR #8 | Not done. Combat rounds and spawn timing. |
+
+No index migration. The big scans that remain are full reads of `items`, `spells_new`, and (once, in `shared_memory`) `skill_caps`, which have to return every row.
 
 ## Tests
 
