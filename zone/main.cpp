@@ -350,10 +350,8 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	// load these here for now until spells and items can be truly repointed to "content_db"
-	database.SetSharedItemsCount(content_db.GetItemsCount());
-	database.SetSharedSpellsCount(content_db.GetSpellsCount());
-
+	// Item and spell counts live in the shared-memory files. Querying them
+	// here scanned items and spells_new on every zone boot.
 	if (!database.LoadItems(hotfix_name)) {
 		LogError("Loading items failed!");
 		LogError("Failed. But ignoring error and going on..");
