@@ -963,13 +963,7 @@ void SharedDatabase::LoadItems(void *data, uint32 size, int32 items, uint32 max_
 
 	EQ::ItemData item;
 
-	const auto& l = ItemsRepository::All(*this);
-
-	if (l.empty()) {
-		return;
-	}
-
-	for (const auto& e : l) {
+	ItemsRepository::ForEach(*this, [&](const ItemsRepository::Items &e) {
 		memset(&item, 0, sizeof(EQ::ItemData));
 
 		// Unique Identifier
@@ -1246,9 +1240,9 @@ void SharedDatabase::LoadItems(void *data, uint32 size, int32 items, uint32 max_
 			hash.insert(item.ID, item);
 		} catch (std::exception &ex) {
 			LogError("Database::LoadItems: {}", ex.what());
-			break;
+			return;
 		}
-	}
+	});
 }
 
 const EQ::ItemData *SharedDatabase::GetItem(uint32 id) const
