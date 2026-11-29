@@ -16,7 +16,16 @@ git submodule update --init submodules/vcpkg submodules/websocketpp
 ./perf/run.sh compare perf/out/results-run1.json perf/out/results-run2.json
 ```
 
-`./perf/run.sh` is the single entry point. It calls `perf/build-release.sh`, starts a private MariaDB on `127.0.0.1:3307`, imports the ProjectEQ archive, runs `world database:updates --skip-backup` and `shared_memory`, boots world plus two zones, writes `perf/out/results-latest.json`, and saves perf and heaptrack captures.
+`./perf/run.sh` is the single entry point for the idle baseline. It calls `perf/build-release.sh`, starts a private MariaDB on `127.0.0.1:3307`, imports the ProjectEQ archive, runs `world database:updates --skip-backup` and `shared_memory`, boots world plus two zones, writes `perf/out/results-latest.json`, and saves perf and heaptrack captures.
+
+Boot cost (shared memory, world, one zone) is a separate command. It reuses the same database, config, and ready-line definitions, repeats the cold boot, and writes medians:
+
+```bash
+python3 perf/harness.py bootbench --skip-build --runs 3 --zone poknowledge --label before
+python3 perf/harness.py bootbench --skip-build --runs 3 --zone poknowledge --label before --profile
+```
+
+`shared_memory` is timed from process start until exit, with the shared directory emptied first. World is timed until the log line `listener started`. The zone is timed until `Zone bootup type`. Peak RSS is `VmHWM`. Query count is the MariaDB `Questions` delta for that process window, minus the one `SHOW GLOBAL STATUS` used to read the counter. Query time is `SUM_TIMER_WAIT` from `performance_schema.events_statements_summary_by_digest`. The zone window is server-wide and includes a quiet world, which has to be up so the zone can connect. Output: `perf/out/bootbench-<label>.json`.
 
 ### Build
 

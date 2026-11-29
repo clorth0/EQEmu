@@ -19,8 +19,10 @@ import re
 import shutil
 import signal
 import socket
+import statistics
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 import zipfile
@@ -191,7 +193,7 @@ def wait_log(path: Path, pattern: str, timeout: float, proc: Proc | None = None)
             if m:
                 tail = "\n".join(text.splitlines()[-40:])
                 raise RuntimeError(f"boot failed ({m.group(0)})\n{tail}")
-        time.sleep(0.25)
+        time.sleep(0.02)
     tail = ""
     if path.exists():
         tail = "\n".join(path.read_text(encoding="utf-8", errors="replace").splitlines()[-40:])
@@ -948,6 +950,517 @@ def questions_delta(start: int | None = None) -> int:
     if start is None:
         return value
     return value - start
+
+
+def read_vmhwm_kb(pid: int) -> int | None:
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1])
+    except OSError:
+        return None
+    return None
+
+
+class PeakRss:
+    """Poll VmHWM until close(). The high-water mark survives the last sample before exit."""
+
+    def __init__(self, pid: int):
+        self.pid = pid
+        self.peak = 0
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _consider(self) -> None:
+        for val in (read_vmhwm_kb(self.pid), read_rss_kb(self.pid)):
+            if val:
+                self.peak = max(self.peak, val)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            self._consider()
+            self._stop.wait(0.02)
+
+    def close(self) -> int:
+        self._consider()
+        self._stop.set()
+        self._thread.join(timeout=1.0)
+        return self.peak
+
+
+def median_number(values: list[float | int | None]) -> float | None:
+    xs = [v for v in values if v is not None]
+    if not xs:
+        return None
+    return statistics.median(xs)
+
+
+def _is_harness_digest(digest: str) -> bool:
+    text = digest.upper()
+    needles = (
+        "SHOW GLOBAL STATUS",
+        "SHOW STATUS",
+        "TRUNCATE",
+        "SET GLOBAL",
+        "SET TIMESTAMP",
+        "EVENTS_STATEMENTS_SUMMARY_BY_DIGEST",
+        "PERFORMANCE_SCHEMA.SETUP_",
+        "INFORMATION_SCHEMA",
+    )
+    return any(needle in text for needle in needles)
+
+
+def query_window_begin() -> int:
+    """Reset statement digests and return the Questions counter.
+
+    The SHOW that reads Questions is not part of the returned baseline: it has
+    already been counted, so the matching read at the end of the window is the
+    only harness statement in the Questions delta.
+    """
+    pfs_reset()
+    try:
+        sql("TRUNCATE TABLE performance_schema.events_statements_summary_by_digest;")
+    except subprocess.CalledProcessError as exc:
+        log(f"digest truncate failed: {exc.stderr[-200:] if exc.stderr else exc}")
+    return questions_delta()
+
+
+def query_window_end(start_questions: int) -> dict:
+    # One SHOW GLOBAL STATUS lands inside this delta. Subtract it below.
+    end_questions = questions_delta()
+    snap = pfs_snapshot(limit=25)
+    raw_delta = end_questions - start_questions
+    snap["questions_delta"] = raw_delta
+    snap["questions_excluding_status_read"] = max(0, raw_delta - 1)
+    server_rows = []
+    harness_count = 0
+    harness_ms = 0.0
+    # pfs_snapshot only returns the top N. Re-read is unnecessary: boot is
+    # dominated by a handful of statements, and the Questions counter is the
+    # total. Sum the returned rows that are not harness bookkeeping.
+    for row in snap.get("by_time") or []:
+        if _is_harness_digest(row.get("digest") or ""):
+            harness_count += int(row.get("count") or 0)
+            harness_ms += float(row.get("total_ms") or 0)
+        else:
+            server_rows.append(row)
+    snap["server_statements_in_top"] = server_rows
+    snap["harness_statements_in_top"] = harness_count
+    snap["harness_ms_in_top"] = round(harness_ms, 3)
+    counted = snap.get("count") or 0
+    total_ms = float(snap.get("total_ms") or 0)
+    snap["server_count_estimate"] = max(0, int(counted) - harness_count)
+    snap["server_total_ms_estimate"] = round(max(0.0, total_ms - harness_ms), 3)
+    return snap
+
+
+def clear_shared_files() -> None:
+    shared = SERVER / "shared"
+    shared.mkdir(parents=True, exist_ok=True)
+    for child in shared.iterdir():
+        if child.is_file() or child.is_symlink():
+            child.unlink()
+    if SHM_STAMP.exists():
+        SHM_STAMP.unlink()
+
+
+def run_shared_memory_timed(bindir: Path) -> dict:
+    clear_shared_files()
+    binary = bindir / "shared_memory"
+    log_path = OUT / "logs" / "shared-memory-bench.log"
+    q0 = query_window_begin()
+    start = time.perf_counter()
+    proc = Proc([str(binary)], log_path, SERVER)
+    peak = PeakRss(proc.pid)
+    deadline = time.time() + 1200
+    code = None
+    while time.time() < deadline:
+        if not proc.alive():
+            code = proc.p.wait()
+            break
+        time.sleep(0.05)
+    else:
+        peak.close()
+        proc.stop()
+        raise TimeoutError("shared_memory timed out")
+    elapsed = time.perf_counter() - start
+    peak_kb = peak.close()
+    text = log_path.read_text(encoding="utf-8", errors="replace")
+    if code != 0:
+        raise RuntimeError(f"shared_memory exited {code}\n" + "\n".join(text.splitlines()[-40:]))
+    queries = query_window_end(q0)
+    return {
+        "seconds": round(elapsed, 3),
+        "peak_rss_kb": peak_kb,
+        "exit_code": code,
+        "queries": queries,
+    }
+
+
+def boot_world_timed(bindir: Path) -> tuple[Proc, dict]:
+    if WORLD_PORT_IN_USE():
+        log(f"world port {WORLD_PORT} is in use; stopping the previous listener")
+        stop_listeners(WORLD_PORT)
+        time.sleep(0.5)
+    q0 = query_window_begin()
+    log_path = OUT / "logs" / "world-bench.log"
+    start = time.perf_counter()
+    proc = Proc([str(bindir / "world")], log_path, SERVER)
+    wait_log(proc.log_path, r"listener started", 180, proc)
+    elapsed = time.perf_counter() - start
+    peak = read_vmhwm_kb(proc.pid)
+    rss = read_rss_kb(proc.pid)
+    queries = query_window_end(q0)
+    return proc, {
+        "seconds": round(elapsed, 3),
+        "peak_rss_kb": peak,
+        "rss_kb_at_ready": rss,
+        "ready_line": "Server (TCP) listener started",
+        "queries": queries,
+    }
+
+
+def boot_zone_timed(bindir: Path, zone: str, port: int) -> tuple[Proc, dict]:
+    q0 = query_window_begin()
+    proc, elapsed = boot_zone(bindir, zone, port, "bench")
+    peak = read_vmhwm_kb(proc.pid)
+    rss = read_rss_kb(proc.pid)
+    queries = query_window_end(q0)
+    return proc, {
+        "zone": zone,
+        "port": port,
+        "seconds": round(elapsed, 3),
+        "peak_rss_kb": peak,
+        "rss_kb_at_ready": rss,
+        "ready_line": "Zone bootup type",
+        "queries": queries,
+        "note": (
+            "Query totals are server-wide. World stays up so the zone can connect; "
+            "a quiet world adds a small number of statements to this window."
+        ),
+    }
+
+
+def _compact_queries(queries: dict) -> dict:
+    top = []
+    for row in (queries.get("server_statements_in_top") or [])[:12]:
+        top.append(
+            {
+                "digest": row.get("digest"),
+                "count": row.get("count"),
+                "total_ms": row.get("total_ms"),
+                "rows_examined": row.get("rows_examined"),
+                "rows_sent": row.get("rows_sent"),
+                "no_index_used": row.get("no_index_used"),
+            }
+        )
+    return {
+        "questions": queries.get("questions_excluding_status_read"),
+        "questions_delta_raw": queries.get("questions_delta"),
+        "pfs_count": queries.get("count"),
+        "pfs_total_ms": queries.get("total_ms"),
+        "server_count_estimate": queries.get("server_count_estimate"),
+        "server_total_ms_estimate": queries.get("server_total_ms_estimate"),
+        "top": top,
+    }
+
+
+def _median_block(runs: list[dict], section: str) -> dict:
+    rows = [r[section] for r in runs]
+    return {
+        "seconds": median_number([r["seconds"] for r in rows]),
+        "peak_rss_kb": median_number([r.get("peak_rss_kb") for r in rows]),
+        "query_questions": median_number([r["queries_compact"]["questions"] for r in rows]),
+        "query_pfs_count": median_number([r["queries_compact"]["pfs_count"] for r in rows]),
+        "query_pfs_total_ms": median_number([r["queries_compact"]["pfs_total_ms"] for r in rows]),
+        "query_server_total_ms": median_number(
+            [r["queries_compact"]["server_total_ms_estimate"] for r in rows]
+        ),
+    }
+
+
+def profile_command(perf: str, cmd: list[str], cwd: Path, dest: Path, log_path: Path) -> dict:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    data = dest.with_suffix(".data")
+    if data.exists():
+        data.unlink()
+    record = [
+        perf,
+        "record",
+        "-e",
+        "cpu-clock",
+        "-F",
+        "997",
+        "-g",
+        "--call-graph",
+        "fp",
+        "-o",
+        str(data),
+        "--",
+        *cmd,
+    ]
+    with log_path.open("w", encoding="utf-8", errors="replace") as fh:
+        proc = subprocess.run(record, cwd=str(cwd), stdout=fh, stderr=subprocess.STDOUT)
+    info: dict = {
+        "data": str(data),
+        "log": str(log_path),
+        "record_rc": proc.returncode,
+        "event": "cpu-clock",
+        "freq": 997,
+        "call_graph": "fp",
+    }
+    if proc.returncode != 0 or not data.exists():
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+        info["error"] = "\n".join(text.splitlines()[-30:])
+        return info
+    report = subprocess.run(
+        [perf, "report", "-i", str(data), "--stdio", "--no-children", "-g", "none", "--percent-limit", "0.5"],
+        capture_output=True,
+        text=True,
+    )
+    report_path = dest.with_suffix(".report.txt")
+    report_path.write_text(report.stdout, encoding="utf-8")
+    info["report"] = str(report_path)
+    info["top_self"] = parse_perf_report(report.stdout)
+    return info
+
+
+def profile_until_ready(
+    perf: str,
+    cmd: list[str],
+    cwd: Path,
+    dest: Path,
+    log_path: Path,
+    ready_pattern: str,
+    timeout: float,
+) -> dict:
+    """Record a long-running process from exec until a ready log line, then stop it."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    data = dest.with_suffix(".data")
+    if data.exists():
+        data.unlink()
+    proc = Proc(cmd, log_path, cwd)
+    record = subprocess.Popen(
+        [
+            perf,
+            "record",
+            "-e",
+            "cpu-clock",
+            "-F",
+            "997",
+            "-g",
+            "--call-graph",
+            "fp",
+            "-p",
+            str(proc.pid),
+            "-o",
+            str(data),
+            "--",
+            "sleep",
+            str(int(timeout) + 30),
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    error = ""
+    err = ""
+    try:
+        wait_log(log_path, ready_pattern, timeout, proc)
+    except Exception as exc:
+        error = str(exc)
+    finally:
+        if record.poll() is None:
+            record.send_signal(signal.SIGINT)
+        try:
+            _, err = record.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            record.kill()
+            _, err = record.communicate(timeout=5)
+        proc.stop()
+    info: dict = {
+        "data": str(data),
+        "log": str(log_path),
+        "record_rc": record.returncode,
+        "event": "cpu-clock",
+        "freq": 997,
+        "call_graph": "fp",
+    }
+    if error:
+        info["boot_error"] = error[-1500:]
+    if err:
+        info["record_stderr"] = err[-800:]
+    if data.exists() and data.stat().st_size > 0:
+        report = subprocess.run(
+            [perf, "report", "-i", str(data), "--stdio", "--no-children", "-g", "none", "--percent-limit", "0.5"],
+            capture_output=True,
+            text=True,
+        )
+        report_path = dest.with_suffix(".report.txt")
+        report_path.write_text(report.stdout, encoding="utf-8")
+        info["report"] = str(report_path)
+        info["top_self"] = parse_perf_report(report.stdout)
+    else:
+        info["error"] = "perf data was not written"
+    return info
+
+
+def bootbench(args: argparse.Namespace) -> int:
+    """Time shared_memory, world, and one zone. Median of --runs. Same DB for every run."""
+    OUT.mkdir(parents=True, exist_ok=True)
+    (OUT / "logs").mkdir(parents=True, exist_ok=True)
+    runs_n = max(1, int(args.runs))
+    if not args.skip_build:
+        ensure_build()
+    bindir = bin_dir()
+    for name in ("zone", "world", "shared_memory"):
+        if not (bindir / name).exists():
+            raise RuntimeError(f"missing binary {bindir / name}; run ./perf/build-release.sh")
+
+    mysql_proc = start_mysql()
+    _ = mysql_proc
+    zip_path, url, digest = resolve_peq_zip()
+    import_database(zip_path, digest)
+    quest_note = write_config()
+    counts = spawn_counts()
+    zone_name = (args.zone or os.environ.get("PERF_BUSY_ZONE") or "").strip()
+    if not zone_name:
+        zone_name = pick_zone(counts, BUSY_PREFERENCE, "busy", None)
+    if zone_name not in counts:
+        raise RuntimeError(f"zone {zone_name} is not in spawn2")
+    if os.environ.get("PERF_MAPS", "auto") != "off":
+        try_download_maps([zone_name])
+    run_database_updates(bindir)
+
+    log(f"bootbench zone={zone_name} runs={runs_n} db={zip_path.name}")
+    runs: list[dict] = []
+    world = None
+    zone = None
+    try:
+        for i in range(1, runs_n + 1):
+            log(f"--- bootbench run {i}/{runs_n} ---")
+            shared = run_shared_memory_timed(bindir)
+            shared["queries_compact"] = _compact_queries(shared.pop("queries"))
+            world, world_row = boot_world_timed(bindir)
+            world_row["queries_compact"] = _compact_queries(world_row.pop("queries"))
+            zone, zone_row = boot_zone_timed(bindir, zone_name, 7002)
+            zone_row["queries_compact"] = _compact_queries(zone_row.pop("queries"))
+            zone.stop()
+            zone = None
+            world.stop()
+            world = None
+            runs.append({"run": i, "shared_memory": shared, "world": world_row, "zone": zone_row})
+            log(
+                "run {i}: shm {shm:.3f}s world {world:.3f}s zone {zone:.3f}s "
+                "zone_questions {q} zone_sql_ms {ms}".format(
+                    i=i,
+                    shm=shared["seconds"],
+                    world=world_row["seconds"],
+                    zone=zone_row["seconds"],
+                    q=zone_row["queries_compact"]["questions"],
+                    ms=zone_row["queries_compact"]["pfs_total_ms"],
+                )
+            )
+        profiles = {}
+        if args.profile:
+            perf = find_perf()
+            profiles["perf_bin"] = perf
+            if not perf:
+                profiles["error"] = "no usable perf binary"
+            else:
+                clear_shared_files()
+                profiles["shared_memory"] = profile_command(
+                    perf,
+                    [str(bindir / "shared_memory")],
+                    SERVER,
+                    CAPTURES / "boot-shared-memory",
+                    OUT / "logs" / "profile-shared-memory.log",
+                )
+                profiles["world"] = profile_until_ready(
+                    perf,
+                    [str(bindir / "world")],
+                    SERVER,
+                    CAPTURES / "boot-world",
+                    OUT / "logs" / "profile-world.log",
+                    r"listener started",
+                    180,
+                )
+                # Zone connects to world. This world is not part of the timed median.
+                world = Proc([str(bindir / "world")], OUT / "logs" / "world-for-profile.log", SERVER)
+                wait_log(world.log_path, r"listener started", 180, world)
+                profiles["zone"] = profile_until_ready(
+                    perf,
+                    [str(bindir / "zone"), f"{zone_name}:7002", "perf"],
+                    SERVER,
+                    CAPTURES / f"boot-{zone_name}",
+                    OUT / "logs" / f"profile-zone-{zone_name}.log",
+                    r"Zone bootup type",
+                    BOOT_TIMEOUT,
+                )
+                world.stop()
+                world = None
+        payload = {
+            "schema": "eqemu-bootbench/1",
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "git_revision": git_rev(),
+            "label": args.label or "",
+            "machine": machine_info(),
+            "build": load_build_manifest() if (OUT / "build-manifest.json").exists() else {},
+            "database": {
+                "engine": server_version(),
+                "filename": zip_path.name,
+                "sha256": digest,
+                "source_url": url,
+                "bytes": zip_path.stat().st_size,
+                "innodb_buffer_pool": os.environ.get("PERF_INNODB_BUFFER_POOL", "1G"),
+                "db_version": db_version(),
+            },
+            "quests": quest_note,
+            "zone": {"name": zone_name, "spawn2_rows": counts.get(zone_name)},
+            "runs": runs,
+            "median": {
+                "shared_memory": _median_block(runs, "shared_memory"),
+                "world": _median_block(runs, "world"),
+                "zone": _median_block(runs, "zone"),
+            },
+            "profiles": profiles,
+            "definitions": {
+                "shared_memory_seconds": "process start until shared_memory exits 0, cold files",
+                "world_seconds": "process start until log line 'listener started'",
+                "zone_seconds": "process start until log line 'Zone bootup type'",
+                "peak_rss_kb": "VmHWM (shared_memory polled until exit; world and zone read at the ready line)",
+                "query_questions": "MariaDB Questions delta during the window, minus the one SHOW GLOBAL STATUS used to read it",
+                "query_pfs_total_ms": "SUM_TIMER_WAIT of performance_schema statement digests in the window",
+                "runs": runs_n,
+            },
+        }
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        label = args.label or "bootbench"
+        latest = OUT / f"bootbench-{label}.json"
+        dated = OUT / f"bootbench-{label}-{stamp}.json"
+        text = json.dumps(payload, indent=2) + "\n"
+        latest.write_text(text, encoding="utf-8")
+        dated.write_text(text, encoding="utf-8")
+        log(f"wrote {latest}")
+        med = payload["median"]
+        log(
+            "median shm {shm}s world {world}s zone {zone}s zone_rss_kb {rss} zone_questions {q} zone_sql_ms {ms}".format(
+                shm=med["shared_memory"]["seconds"],
+                world=med["world"]["seconds"],
+                zone=med["zone"]["seconds"],
+                rss=med["zone"]["peak_rss_kb"],
+                q=med["zone"]["query_questions"],
+                ms=med["zone"]["query_pfs_total_ms"],
+            )
+        )
+        return 0
+    finally:
+        if zone is not None:
+            zone.stop()
+        if world is not None:
+            world.stop()
 
 
 def cleanup_injected_spawns() -> int:
@@ -1827,11 +2340,22 @@ def main() -> int:
     cmp = sub.add_parser("compare", help="check two results JSON files against the variance policy")
     cmp.add_argument("a")
     cmp.add_argument("b")
+    bench = sub.add_parser(
+        "bootbench",
+        help="median shared_memory, world, and one zone boot (time, queries, peak RSS)",
+    )
+    bench.add_argument("--runs", type=int, default=3)
+    bench.add_argument("--zone", default="", help="zone short name (default: busy preference, poknowledge first)")
+    bench.add_argument("--label", default="", help="suffix for perf/out/bootbench-<label>.json")
+    bench.add_argument("--profile", action="store_true", help="after the timed runs, perf-record shared_memory and the zone boot")
+    bench.add_argument("--skip-build", action="store_true")
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--skip-profile", action="store_true")
     args = parser.parse_args()
     if args.cmd == "compare":
         return compare_results(Path(args.a), Path(args.b))
+    if args.cmd == "bootbench":
+        return bootbench(args)
     return measure(args)
 
 
