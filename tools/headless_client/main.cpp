@@ -1,0 +1,229 @@
+#include "bot.h"
+#include "crypt.h"
+#include "common/event/event_loop.h"
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+void Usage()
+{
+	std::cerr
+		<< "headless_client --host HOST --password PASS [options]\n"
+		<< "  --login-port N       Titanium login UDP port (default 5998)\n"
+		<< "  --world-port N       world UDP port (default 9000)\n"
+		<< "  --account-prefix S   account name prefix (default headless)\n"
+		<< "  --account S          single account name (overrides prefix+index)\n"
+		<< "  --count N            concurrent bots (default 1)\n"
+		<< "  --ramp N             bots started per second (default 5)\n"
+		<< "  --duration SEC       seconds to stay in zone (default 30)\n"
+		<< "  --zone NAME          require this zone short name\n"
+		<< "  --server NAME        world long name; default is the first listed\n"
+		<< "  --json PATH          write summary JSON\n"
+		<< "  --who                send /who after zone-in\n"
+		<< "  --say                send a say message after zone-in\n"
+		<< "  --verbose            log each bot step\n";
+}
+
+std::string CharName(int index)
+{
+	// Letters only, first upper, rest lower, no triple repeats, unique per index.
+	std::string name = "Hcxq";
+	name.push_back(static_cast<char>('a' + ((index / 26) % 26)));
+	name.push_back(static_cast<char>('a' + (index % 26)));
+	return name;
+}
+
+std::string JsonEscape(const std::string &s)
+{
+	std::string o;
+	for (char c : s) {
+		if (c == '"' || c == '\\') {
+			o.push_back('\\');
+		}
+		o.push_back(c);
+	}
+	return o;
+}
+
+} // namespace
+
+	int Main(int argc, char **argv)
+{
+	BotConfig base;
+	std::string prefix = "headless";
+	std::string single_account;
+	std::string json_path;
+	int count = 1;
+	double ramp = 5.0;
+
+	for (int i = 1; i < argc; ++i) {
+		std::string a = argv[i];
+		auto need = [&](const char *name) -> const char * {
+			if (i + 1 >= argc) {
+				std::cerr << "missing value for " << name << "\n";
+				std::exit(2);
+			}
+			return argv[++i];
+		};
+		if (a == "--help" || a == "-h") {
+			Usage();
+			return 0;
+		} else if (a == "--host") {
+			base.host = need("--host");
+		} else if (a == "--login-port") {
+			base.login_port = std::atoi(need("--login-port"));
+		} else if (a == "--world-port") {
+			base.world_port = std::atoi(need("--world-port"));
+		} else if (a == "--account-prefix") {
+			prefix = need("--account-prefix");
+		} else if (a == "--account") {
+			single_account = need("--account");
+		} else if (a == "--password") {
+			base.password = need("--password");
+		} else if (a == "--count") {
+			count = std::atoi(need("--count"));
+		} else if (a == "--ramp") {
+			ramp = std::atof(need("--ramp"));
+		} else if (a == "--duration") {
+			base.duration_sec = std::atoi(need("--duration"));
+		} else if (a == "--zone") {
+			base.zone = need("--zone");
+		} else if (a == "--server") {
+			base.server_name = need("--server");
+		} else if (a == "--json") {
+			json_path = need("--json");
+		} else if (a == "--who") {
+			base.send_who = true;
+		} else if (a == "--say") {
+			base.send_say = true;
+		} else if (a == "--verbose") {
+			base.verbose = true;
+		} else {
+			std::cerr << "unknown argument " << a << "\n";
+			Usage();
+			return 2;
+		}
+	}
+
+	if (base.password.empty() || count < 1) {
+		Usage();
+		return 2;
+	}
+	if (!HeadlessCryptInit()) {
+		std::cerr << "failed to initialize login crypto\n";
+		return 1;
+	}
+
+	std::vector<HeadlessBot *> bots;
+	bots.reserve(static_cast<size_t>(count));
+	int started = 0;
+	auto t0 = std::chrono::steady_clock::now();
+	const double ramp_interval = ramp > 0 ? 1.0 / ramp : 0;
+
+	while (true) {
+		auto now = std::chrono::steady_clock::now();
+		double elapsed = std::chrono::duration<double>(now - t0).count();
+		while (started < count && elapsed + 1e-6 >= started * ramp_interval) {
+			BotConfig cfg = base;
+			int index = started + 1;
+			cfg.account = single_account.empty() ? prefix + std::to_string(index) : single_account;
+			cfg.character = CharName(started);
+			auto *bot = new HeadlessBot(cfg);
+			bot->Start();
+			bots.push_back(bot);
+			++started;
+			if (!single_account.empty()) {
+				break;
+			}
+		}
+
+		try {
+			EQ::EventLoop::Get().Process();
+		} catch (const std::exception &ex) {
+			std::cerr << "event loop: " << ex.what() << "\n";
+		}
+		bool all_done = started == count;
+		for (auto *bot : bots) {
+			try {
+				bot->Tick();
+			} catch (const std::exception &ex) {
+				std::cerr << "bot tick: " << ex.what() << "\n";
+			}
+			if (!bot->Done()) {
+				all_done = false;
+			}
+		}
+		if (all_done) {
+			break;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
+
+	int failures = 0;
+	const char *steps[] = {"login", "server_select", "world", "character", "enter_world", "zone_in", "stay", "disconnect"};
+	std::string json = "{\n  \"protocol\": \"Titanium\",\n  \"count\": " + std::to_string(count) + ",\n  \"steps\": {\n";
+	for (size_t s = 0; s < sizeof(steps) / sizeof(steps[0]); ++s) {
+		int ok = 0;
+		int fail = 0;
+		double ms = 0;
+		for (auto *bot : bots) {
+			auto it = bot->Result().steps.find(steps[s]);
+			if (it == bot->Result().steps.end()) {
+				continue;
+			}
+			if (it->second.ok) {
+				++ok;
+				ms += it->second.ms;
+			} else {
+				++fail;
+			}
+		}
+		json += std::string("    \"") + steps[s] + "\": {\"success\": " + std::to_string(ok)
+			+ ", \"fail\": " + std::to_string(fail)
+			+ ", \"ms_avg\": " + std::to_string(ok ? ms / ok : 0) + "}";
+		json += (s + 1 == sizeof(steps) / sizeof(steps[0])) ? "\n" : ",\n";
+	}
+	json += "  },\n  \"bots\": [\n";
+	for (size_t i = 0; i < bots.size(); ++i) {
+		const auto &r = bots[i]->Result();
+		if (!r.ok) {
+			++failures;
+		}
+		json += "    {\"account\": \"" + JsonEscape(r.account) + "\", \"character\": \"" + JsonEscape(r.character)
+			+ "\", \"zone\": \"" + JsonEscape(r.zone) + "\", \"ok\": " + (r.ok ? "true" : "false")
+			+ ", \"error\": \"" + JsonEscape(r.error) + "\"}";
+		json += (i + 1 == bots.size()) ? "\n" : ",\n";
+	}
+	json += "  ],\n  \"ok\": " + std::string(failures == 0 ? "true" : "false") + "\n}\n";
+
+	std::cout << json;
+	if (!json_path.empty()) {
+		std::ofstream out(json_path);
+		out << json;
+	}
+
+	for (auto *bot : bots) {
+		delete bot;
+	}
+	HeadlessCryptShutdown();
+	return failures == 0 ? 0 : 1;
+}
+
+int main(int argc, char **argv)
+{
+	try {
+		return Main(argc, argv);
+	} catch (const std::exception &ex) {
+		std::cerr << "headless_client: " << ex.what() << "\n";
+		return 1;
+	}
+}

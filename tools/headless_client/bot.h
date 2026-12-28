@@ -1,0 +1,135 @@
+#pragma once
+
+#include "session.h"
+
+#include <chrono>
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
+struct BotConfig {
+	std::string host = "127.0.0.1";
+	int login_port = 5998;
+	int world_port = 9000;
+	std::string account;
+	std::string password;
+	std::string character;
+	std::string server_name;
+	std::string zone; // expected zone short name; empty accepts whatever world sends
+	int duration_sec = 30;
+	bool send_who = false;
+	bool send_say = false;
+	bool verbose = false;
+};
+
+struct StepResult {
+	bool ok = false;
+	double ms = 0;
+	std::string error;
+};
+
+struct BotResult {
+	std::string account;
+	std::string character;
+	std::string zone;
+	bool ok = false;
+	std::string error;
+	std::map<std::string, StepResult> steps;
+};
+
+class HeadlessBot {
+public:
+	explicit HeadlessBot(BotConfig cfg);
+
+	void Start();
+	void Tick();
+	bool Done() const { return m_done; }
+	const BotResult &Result() const { return m_result; }
+
+private:
+	enum class Phase {
+		Idle,
+		LoginConnect,
+		LoginHandshake,
+		LoginAuth,
+		ServerList,
+		Play,
+		WorldConnect,
+		WorldLogin,
+		CharSelect,
+		NameApproval,
+		CharCreate,
+		EnterWorld,
+		ZoneConnect,
+		ZoneHandshake,
+		InZone,
+		Disconnect,
+		Done,
+		Failed
+	};
+
+	void Fail(const std::string &step, const std::string &error);
+	void BeginStep(const std::string &step);
+	void FinishStep(const std::string &step);
+	void Trace(const std::string &msg) const;
+	double ElapsedMs() const;
+	bool TimedOut(double limit_ms) const;
+
+	void TickLogin();
+	void TickWorld();
+	void TickZone();
+	void HandleLoginPacket(const AppPacket &app);
+	void HandleWorldPacket(const AppPacket &app);
+	void HandleZonePacket(const AppPacket &app);
+	void SendLogin();
+	void SendServerListRequest();
+	void SendPlay(uint32_t server_id);
+	void SendWorldLogin();
+	void SendCrcAndEnter();
+	void SendCharCreate();
+	void SendZoneEntry();
+	void SendPosition();
+	void BeginDisconnect();
+
+	bool ParseServerList(const AppPacket &app);
+	bool ParseLoginAccepted(const AppPacket &app);
+	void ParseCharInfo(const AppPacket &app);
+	void ParseOwnSpawn(const AppPacket &app);
+
+	BotConfig m_cfg;
+	BotResult m_result;
+	Phase m_phase = Phase::Idle;
+	bool m_done = false;
+	std::string m_step;
+	std::chrono::steady_clock::time_point m_step_start{};
+	std::chrono::steady_clock::time_point m_phase_start{};
+	std::chrono::steady_clock::time_point m_zone_start{};
+	std::chrono::steady_clock::time_point m_last_move{};
+
+	HeadlessSession m_login;
+	HeadlessSession m_world;
+	HeadlessSession m_zone;
+
+	uint32_t m_account_id = 0;
+	std::string m_session_key;
+	std::string m_world_host;
+	uint32_t m_server_id = 0;
+	std::string m_zone_host;
+	int m_zone_port = 0;
+	bool m_have_character = false;
+	bool m_sent_req_new_zone = false;
+	bool m_sent_req_spawn = false;
+	bool m_echoed_exp = false;
+	bool m_sent_ready = false;
+	bool m_seen_profile = false;
+	uint16_t m_spawn_id = 0;
+	float m_x = 0;
+	float m_y = 0;
+	float m_z = 0;
+	float m_walk_dir = 1;
+	uint16_t m_move_seq = 0;
+	bool m_logout_sent = false;
+	bool m_logout_reply = false;
+	std::chrono::steady_clock::time_point m_disconnect_start{};
+};

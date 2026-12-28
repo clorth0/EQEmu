@@ -1,0 +1,731 @@
+#include "bot.h"
+
+#include "crypt.h"
+#include "common/eq_packet_structs.h"
+#include "common/patches/titanium_structs.h"
+#include "loginserver/login_types.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <iostream>
+
+namespace {
+
+// Titanium opcodes from utils/patches/patch_Titanium.conf and login_opcodes.conf.
+constexpr uint16_t OP_SessionReady = 0x0001;
+constexpr uint16_t OP_Login = 0x0002;
+constexpr uint16_t OP_ServerListRequest = 0x0004;
+constexpr uint16_t OP_PlayEverquestRequest = 0x000d;
+constexpr uint16_t OP_ChatMessage = 0x0016;
+constexpr uint16_t OP_LoginAccepted = 0x0017;
+constexpr uint16_t OP_ServerListResponse = 0x0018;
+constexpr uint16_t OP_PlayEverquestResponse = 0x0021;
+
+constexpr uint16_t OP_SendLoginInfo = 0x4dd0;
+constexpr uint16_t OP_SendCharInfo = 0x4513;
+constexpr uint16_t OP_CharacterCreate = 0x10b2;
+constexpr uint16_t OP_ApproveName = 0x3ea6;
+constexpr uint16_t OP_EnterWorld = 0x7cba;
+constexpr uint16_t OP_WorldClientReady = 0x5e99;
+constexpr uint16_t OP_World_Client_CRC1 = 0x5072;
+constexpr uint16_t OP_World_Client_CRC2 = 0x5b18;
+constexpr uint16_t OP_ZoneServerInfo = 0x61b6;
+constexpr uint16_t OP_WorldComplete = 0x509d;
+constexpr uint16_t OP_ZoneUnavail = 0x407c;
+constexpr uint16_t OP_ZoneEntry = 0x7213;
+constexpr uint16_t OP_ZoneSpawns = 0x2e78;
+constexpr uint16_t OP_NewZone = 0x0920;
+constexpr uint16_t OP_ReqClientSpawn = 0x0322;
+constexpr uint16_t OP_ReqNewZone = 0x7ac5;
+constexpr uint16_t OP_PlayerProfile = 0x75df;
+constexpr uint16_t OP_SendExpZonein = 0x0587;
+constexpr uint16_t OP_ClientReady = 0x5e20;
+constexpr uint16_t OP_ClientUpdate = 0x14cb;
+constexpr uint16_t OP_ChannelMessage = 0x1004;
+constexpr uint16_t OP_WhoAllRequest = 0x5cdd;
+constexpr uint16_t OP_Logout = 0x61ff;
+constexpr uint16_t OP_LogoutReply = 0x3cdc;
+
+// OP_WorldObjectsSent is 0x5f48 in patch_Titanium.conf. Keep the constant honest.
+constexpr uint16_t OP_WorldObjectsSentTitanium = 0x5f48;
+
+std::string ReadCString(const char *data, size_t len, size_t &off)
+{
+	std::string s;
+	while (off < len && data[off] != 0) {
+		s.push_back(data[off]);
+		++off;
+	}
+	if (off < len) {
+		++off;
+	}
+	return s;
+}
+
+uint32_t ReadU32(const char *data, size_t len, size_t &off)
+{
+	if (off + 4 > len) {
+		off = len;
+		return 0;
+	}
+	uint32_t v = 0;
+	memcpy(&v, data + off, 4);
+	off += 4;
+	return v;
+}
+
+} // namespace
+
+HeadlessBot::HeadlessBot(BotConfig cfg)
+	: m_cfg(std::move(cfg))
+{
+	m_result.account = m_cfg.account;
+	m_result.character = m_cfg.character;
+}
+
+void HeadlessBot::Trace(const std::string &msg) const
+{
+	if (m_cfg.verbose) {
+		std::cerr << "[" << m_cfg.account << "] " << msg << "\n";
+	}
+}
+
+double HeadlessBot::ElapsedMs() const
+{
+	return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m_phase_start).count();
+}
+
+bool HeadlessBot::TimedOut(double limit_ms) const
+{
+	return ElapsedMs() > limit_ms;
+}
+
+void HeadlessBot::BeginStep(const std::string &step)
+{
+	m_step = step;
+	m_step_start = std::chrono::steady_clock::now();
+	m_phase_start = m_step_start;
+}
+
+void HeadlessBot::FinishStep(const std::string &step)
+{
+	StepResult r;
+	r.ok = true;
+	r.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m_step_start).count();
+	m_result.steps[step] = r;
+}
+
+void HeadlessBot::Fail(const std::string &step, const std::string &error)
+{
+	StepResult r;
+	r.ok = false;
+	r.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m_step_start).count();
+	r.error = error;
+	m_result.steps[step] = r;
+	m_result.ok = false;
+	m_result.error = step + ": " + error;
+	m_phase = Phase::Failed;
+	m_done = true;
+	m_login.Close();
+	m_world.Close();
+	m_zone.Close();
+	Trace("FAIL " + m_result.error);
+}
+
+void HeadlessBot::Start()
+{
+	BeginStep("login");
+	m_phase = Phase::LoginConnect;
+	if (!m_login.Connect(m_cfg.host, m_cfg.login_port)) {
+		Fail("login", m_login.Error());
+	}
+}
+
+void HeadlessBot::Tick()
+{
+	if (m_done) {
+		return;
+	}
+	switch (m_phase) {
+	case Phase::LoginConnect:
+	case Phase::LoginHandshake:
+	case Phase::LoginAuth:
+	case Phase::ServerList:
+	case Phase::Play:
+		TickLogin();
+		break;
+	case Phase::WorldConnect:
+	case Phase::WorldLogin:
+	case Phase::CharSelect:
+	case Phase::NameApproval:
+	case Phase::CharCreate:
+	case Phase::EnterWorld:
+		TickWorld();
+		break;
+	case Phase::ZoneConnect:
+	case Phase::ZoneHandshake:
+	case Phase::InZone:
+	case Phase::Disconnect:
+		TickZone();
+		break;
+	default:
+		break;
+	}
+}
+
+void HeadlessBot::TickLogin()
+{
+	if (m_phase == Phase::LoginConnect) {
+		if (m_login.Connected()) {
+			m_phase = Phase::LoginHandshake;
+			m_phase_start = std::chrono::steady_clock::now();
+			// SessionReady payload is a uint32 sequence.
+			uint32_t seq = 2;
+			m_login.Send(OP_SessionReady, &seq, sizeof(seq));
+			Trace("sent session ready");
+		} else if (m_login.Closed() || TimedOut(15000)) {
+			Fail("login", m_login.Error().empty() ? "login session timed out" : m_login.Error());
+		}
+		return;
+	}
+
+	AppPacket app;
+	while (m_login.Pop(app)) {
+		HandleLoginPacket(app);
+		if (m_done || m_phase == Phase::WorldConnect) {
+			return;
+		}
+	}
+
+	if (m_login.Closed() && m_phase != Phase::WorldConnect) {
+		Fail(m_step, "login connection closed");
+		return;
+	}
+	if (TimedOut(20000)) {
+		Fail(m_step, "login step timed out");
+	}
+}
+
+void HeadlessBot::HandleLoginPacket(const AppPacket &app)
+{
+	if (app.opcode == OP_ChatMessage && m_phase == Phase::LoginHandshake) {
+		m_phase = Phase::LoginAuth;
+		m_phase_start = std::chrono::steady_clock::now();
+		SendLogin();
+		return;
+	}
+	if (app.opcode == OP_LoginAccepted && m_phase == Phase::LoginAuth) {
+		if (!ParseLoginAccepted(app)) {
+			Fail("login", "login rejected");
+			return;
+		}
+		FinishStep("login");
+		BeginStep("server_select");
+		m_phase = Phase::ServerList;
+		SendServerListRequest();
+		return;
+	}
+	if (app.opcode == OP_ServerListResponse && m_phase == Phase::ServerList) {
+		if (!ParseServerList(app)) {
+			Fail("server_select", "no matching world server");
+			return;
+		}
+		m_phase = Phase::Play;
+		m_phase_start = std::chrono::steady_clock::now();
+		SendPlay(m_server_id);
+		return;
+	}
+	if (app.opcode == OP_PlayEverquestResponse && m_phase == Phase::Play) {
+		if (app.payload.size() < sizeof(LoginBaseMessage) + 1) {
+			Fail("server_select", "short play response");
+			return;
+		}
+		const auto *reply = reinterpret_cast<const LoginBaseReplyMessage *>(app.payload.data() + sizeof(LoginBaseMessage));
+		if (!reply->success) {
+			Fail("server_select", "play request rejected");
+			return;
+		}
+		FinishStep("server_select");
+		m_login.Close();
+		BeginStep("world");
+		m_phase = Phase::WorldConnect;
+		if (!m_world.Connect(m_world_host.empty() ? m_cfg.host : m_world_host, m_cfg.world_port)) {
+			Fail("world", m_world.Error());
+		}
+	}
+}
+
+void HeadlessBot::SendLogin()
+{
+	std::string plain = m_cfg.account;
+	plain.push_back('\0');
+	plain += m_cfg.password;
+	plain.push_back('\0');
+
+	const size_t enc_len = HeadlessCryptPaddedSize(plain.size());
+	std::vector<char> packet(sizeof(LoginBaseMessage) + enc_len, 0);
+	auto *hdr = reinterpret_cast<LoginBaseMessage *>(packet.data());
+	hdr->sequence = 3;
+	hdr->compressed = false;
+	hdr->encrypt_type = 2;
+	if (!HeadlessCryptBlock(plain.data(), plain.size(), packet.data() + sizeof(LoginBaseMessage), true)) {
+		Fail("login", "credential encrypt failed");
+		return;
+	}
+	m_login.Send(OP_Login, packet.data(), packet.size());
+	Trace("sent login");
+}
+
+bool HeadlessBot::ParseLoginAccepted(const AppPacket &app)
+{
+	if (app.payload.size() < sizeof(LoginBaseMessage) + 8) {
+		return false;
+	}
+	const size_t enc_len = app.payload.size() - sizeof(LoginBaseMessage);
+	if (enc_len % 8 != 0) {
+		return false;
+	}
+	std::vector<char> plain(enc_len, 0);
+	if (!HeadlessCryptBlock(app.payload.data() + sizeof(LoginBaseMessage), enc_len, plain.data(), false)) {
+		return false;
+	}
+	if (plain.size() < 10) {
+		return false;
+	}
+	const bool success = plain[0] != 0;
+	uint32_t lsid = 0;
+	// Packed PlayerLoginReply: success, error, str[1], unk1, unk2, lsid, key[11]
+	if (plain.size() < 23) {
+		return false;
+	}
+	memcpy(&lsid, plain.data() + 8, 4);
+	if (!success || lsid == 0) {
+		return false;
+	}
+	m_account_id = lsid;
+	m_session_key.assign(plain.data() + 12, strnlen(plain.data() + 12, 10));
+	Trace("login accepted account " + std::to_string(m_account_id));
+	return !m_session_key.empty();
+}
+
+void HeadlessBot::SendServerListRequest()
+{
+	LoginBaseMessage hdr{};
+	hdr.sequence = 4;
+	m_login.Send(OP_ServerListRequest, &hdr, sizeof(hdr));
+}
+
+bool HeadlessBot::ParseServerList(const AppPacket &app)
+{
+	const char *data = app.payload.data();
+	size_t len = app.payload.size();
+	size_t off = sizeof(LoginBaseMessage);
+	if (len < off + 6) {
+		return false;
+	}
+	off += 1; // success
+	off += 4; // error id
+	ReadCString(data, len, off); // reply string
+	uint32_t count = ReadU32(data, len, off);
+	struct Entry {
+		std::string ip;
+		uint32_t id = 0;
+		std::string name;
+	};
+	std::vector<Entry> entries;
+	for (uint32_t i = 0; i < count && off < len; ++i) {
+		Entry e;
+		e.ip = ReadCString(data, len, off);
+		ReadU32(data, len, off); // type
+		e.id = ReadU32(data, len, off);
+		e.name = ReadCString(data, len, off);
+		ReadCString(data, len, off); // country
+		ReadCString(data, len, off); // language
+		ReadU32(data, len, off); // status
+		ReadU32(data, len, off); // players
+		entries.push_back(std::move(e));
+	}
+	if (entries.empty()) {
+		if (m_cfg.verbose) {
+			std::cerr << "server list parse failed, payload " << len << " bytes, count field " << count << "\n";
+			for (size_t i = 0; i < len && i < 128; ++i) {
+				std::fprintf(stderr, "%02x%s", static_cast<unsigned char>(data[i]), (i + 1) % 16 == 0 ? "\n" : " ");
+			}
+			std::fprintf(stderr, "\n");
+		}
+		return false;
+	}
+	const Entry *pick = &entries.front();
+	if (!m_cfg.server_name.empty()) {
+		pick = nullptr;
+		for (const auto &e : entries) {
+			if (e.name == m_cfg.server_name) {
+				pick = &e;
+				break;
+			}
+		}
+		if (!pick) {
+			return false;
+		}
+	}
+	m_server_id = pick->id;
+	m_world_host = pick->ip.empty() ? m_cfg.host : pick->ip;
+	Trace("selected world " + pick->name + " at " + m_world_host);
+	return m_server_id != 0;
+}
+
+void HeadlessBot::SendPlay(uint32_t server_id)
+{
+	PlayEverquestRequest req{};
+	req.base_header.sequence = 5;
+	req.server_number = server_id;
+	m_login.Send(OP_PlayEverquestRequest, &req, sizeof(req));
+}
+
+void HeadlessBot::TickWorld()
+{
+	if (m_phase == Phase::WorldConnect) {
+		if (m_world.Connected()) {
+			BeginStep("world");
+			SendWorldLogin();
+			m_phase = Phase::WorldLogin;
+			m_phase_start = std::chrono::steady_clock::now();
+		} else if (m_world.Closed() || TimedOut(15000)) {
+			Fail("world", "world session timed out");
+		}
+		return;
+	}
+
+	AppPacket app;
+	while (m_world.Pop(app)) {
+		HandleWorldPacket(app);
+		if (m_done || m_phase == Phase::ZoneConnect) {
+			return;
+		}
+	}
+
+	if (m_phase == Phase::EnterWorld && m_world.Closed() && m_zone_port == 0) {
+		Fail("enter_world", "world closed before zone info");
+		return;
+	}
+	if (m_phase != Phase::ZoneConnect && TimedOut(m_phase == Phase::EnterWorld ? 90000 : 30000)) {
+		Fail(m_step, "world step timed out");
+	}
+}
+
+void HeadlessBot::SendWorldLogin()
+{
+	LoginInfo info{};
+	std::string id = std::to_string(m_account_id);
+	memcpy(info.login_info, id.c_str(), std::min(id.size(), sizeof(info.login_info) - 1));
+	size_t off = id.size() + 1;
+	if (off + m_session_key.size() < sizeof(info.login_info)) {
+		memcpy(info.login_info + off, m_session_key.c_str(), m_session_key.size());
+	}
+	info.zoning = 0;
+	m_world.Send(OP_SendLoginInfo, &info, sizeof(info));
+	Trace("sent world login info");
+}
+
+void HeadlessBot::HandleWorldPacket(const AppPacket &app)
+{
+	if (app.opcode == OP_SendCharInfo && (m_phase == Phase::WorldLogin || m_phase == Phase::CharCreate || m_phase == Phase::CharSelect)) {
+		if (m_phase == Phase::WorldLogin) {
+			FinishStep("world");
+			BeginStep("character");
+		}
+		ParseCharInfo(app);
+		m_phase = Phase::CharSelect;
+		m_phase_start = std::chrono::steady_clock::now();
+		if (m_have_character) {
+			FinishStep("character");
+			BeginStep("enter_world");
+			SendCrcAndEnter();
+			m_phase = Phase::EnterWorld;
+			m_phase_start = std::chrono::steady_clock::now();
+		} else if (m_phase == Phase::CharSelect) {
+			NameApproval_Struct approval{};
+			strncpy(approval.name, m_cfg.character.c_str(), sizeof(approval.name) - 1);
+			approval.race_id = 1;  // Human
+			approval.class_id = 1; // Warrior
+			m_world.Send(OP_ApproveName, &approval, sizeof(approval));
+			m_phase = Phase::NameApproval;
+			m_phase_start = std::chrono::steady_clock::now();
+			Trace("requested name approval");
+		}
+		return;
+	}
+	if (app.opcode == OP_ApproveName && (m_phase == Phase::NameApproval || m_phase == Phase::CharCreate)) {
+		if (app.payload.empty() || app.payload[0] == 0) {
+			Fail("character", "character name or creation rejected, reply bytes " + std::to_string(app.payload.size())
+				+ (app.payload.empty() ? "" : " first " + std::to_string(static_cast<unsigned char>(app.payload[0]))));
+			return;
+		}
+		if (m_phase == Phase::CharCreate) {
+			return;
+		}
+		SendCharCreate();
+		m_phase = Phase::CharCreate;
+		m_phase_start = std::chrono::steady_clock::now();
+		return;
+	}
+	if (app.opcode == OP_ZoneUnavail) {
+		Fail("enter_world", "zone unavailable");
+		return;
+	}
+	if (app.opcode == OP_ZoneServerInfo && m_phase == Phase::EnterWorld) {
+		if (app.payload.size() < sizeof(ZoneServerInfo_Struct)) {
+			Fail("enter_world", "short zone server info");
+			return;
+		}
+		const auto *zsi = reinterpret_cast<const ZoneServerInfo_Struct *>(app.payload.data());
+		m_zone_host = zsi->ip;
+		m_zone_port = zsi->port;
+		if (m_zone_host.empty() || m_zone_host == "0.0.0.0") {
+			m_zone_host = m_cfg.host;
+		}
+		m_world.Send(OP_WorldComplete, nullptr, 0);
+		FinishStep("enter_world");
+		BeginStep("zone_in");
+		m_phase = Phase::ZoneConnect;
+		m_world.Close();
+		if (!m_zone.Connect(m_zone_host, m_zone_port)) {
+			Fail("zone_in", m_zone.Error());
+		}
+		Trace("connecting to zone " + m_zone_host + ":" + std::to_string(m_zone_port));
+	}
+}
+
+void HeadlessBot::ParseCharInfo(const AppPacket &app)
+{
+	m_have_character = false;
+	if (app.payload.size() < sizeof(Titanium::structs::CharacterSelect_Struct)) {
+		return;
+	}
+	const auto *cs = reinterpret_cast<const Titanium::structs::CharacterSelect_Struct *>(app.payload.data());
+	for (int i = 0; i < 10; ++i) {
+		std::string name(cs->Name[i], strnlen(cs->Name[i], 64));
+		if (name == m_cfg.character) {
+			m_have_character = true;
+			m_result.character = name;
+			return;
+		}
+	}
+}
+
+void HeadlessBot::SendCharCreate()
+{
+	Titanium::structs::CharCreate_Struct cc{};
+	cc.class_ = 1;
+	cc.race = 1;
+	cc.gender = 0;
+	cc.start_zone = 1; // Qeynos
+	cc.deity = 396;    // Agnostic
+	// Human warrior base+class: STR 85 STA 85 AGI 80 DEX 75 WIS 75 INT 75 CHA 75, plus 25 points.
+	cc.STR = 110;
+	cc.STA = 85;
+	cc.AGI = 80;
+	cc.DEX = 75;
+	cc.WIS = 75;
+	cc.INT = 75;
+	cc.CHA = 75;
+	cc.tutorial = 0;
+	m_world.Send(OP_CharacterCreate, &cc, sizeof(cc));
+	Trace("sent character create");
+}
+
+void HeadlessBot::SendCrcAndEnter()
+{
+	// World clears the post-create tutorial flag when CRC1 arrives, and the
+	// default rules leave checksum verification off, so the handler returns
+	// before reading the body. A full Checksum_Struct is 2056 bytes, which
+	// overflows the reliable-stream 512-byte send buffer if it is not fragmented.
+	uint64_t crc = 0;
+	m_world.Send(OP_World_Client_CRC1, &crc, sizeof(crc));
+	m_world.Send(OP_World_Client_CRC2, &crc, sizeof(crc));
+	m_world.Send(OP_WorldClientReady, nullptr, 0);
+	EnterWorld_Struct ew{};
+	strncpy(ew.name, m_cfg.character.c_str(), sizeof(ew.name) - 1);
+	ew.tutorial = 0;
+	ew.return_home = 0;
+	m_world.Send(OP_EnterWorld, &ew, sizeof(ew));
+	Trace("sent enter world");
+}
+
+void HeadlessBot::TickZone()
+{
+	if (m_phase == Phase::ZoneConnect) {
+		if (m_zone.Connected()) {
+			SendZoneEntry();
+			m_phase = Phase::ZoneHandshake;
+			m_phase_start = std::chrono::steady_clock::now();
+		} else if (m_zone.Closed() || TimedOut(15000)) {
+			Fail("zone_in", "zone session timed out");
+		}
+		return;
+	}
+
+	AppPacket app;
+	while (m_zone.Pop(app)) {
+		HandleZonePacket(app);
+		if (m_done) {
+			return;
+		}
+	}
+
+	if (m_phase == Phase::ZoneHandshake && TimedOut(30000)) {
+		Fail("zone_in", "zone handshake timed out");
+		return;
+	}
+	if (m_phase == Phase::InZone) {
+		auto now = std::chrono::steady_clock::now();
+		if (now - m_last_move > std::chrono::milliseconds(500)) {
+			SendPosition();
+			m_last_move = now;
+		}
+		double stayed = std::chrono::duration<double>(now - m_zone_start).count();
+		if (stayed >= m_cfg.duration_sec) {
+			FinishStep("stay");
+			BeginDisconnect();
+		}
+		return;
+	}
+	if (m_phase == Phase::Disconnect) {
+		auto waited = std::chrono::steady_clock::now() - m_disconnect_start;
+		if (m_logout_reply || m_zone.Closed() || waited > std::chrono::seconds(5)) {
+			m_zone.Close();
+			FinishStep("disconnect");
+			m_result.ok = true;
+			m_phase = Phase::Done;
+			m_done = true;
+		}
+	}
+}
+
+void HeadlessBot::SendZoneEntry()
+{
+	ClientZoneEntry_Struct ze{};
+	strncpy(ze.char_name, m_cfg.character.c_str(), sizeof(ze.char_name) - 1);
+	m_zone.Send(OP_ZoneEntry, &ze, sizeof(ze));
+	Trace("sent zone entry");
+}
+
+void HeadlessBot::HandleZonePacket(const AppPacket &app)
+{
+	if (app.opcode == OP_LogoutReply) {
+		m_logout_reply = true;
+	}
+	if (m_phase == Phase::ZoneHandshake || m_phase == Phase::InZone) {
+		if (app.opcode == OP_PlayerProfile) {
+			m_seen_profile = true;
+		}
+		if (app.opcode == OP_ZoneSpawns || app.opcode == OP_ZoneEntry) {
+			ParseOwnSpawn(app);
+		}
+		if (app.opcode == OP_NewZone && app.payload.size() >= 96) {
+			m_result.zone.assign(app.payload.data() + 64, strnlen(app.payload.data() + 64, 32));
+			if (!m_cfg.zone.empty() && m_result.zone != m_cfg.zone) {
+				Fail("zone_in", "entered zone " + m_result.zone + " expected " + m_cfg.zone);
+				return;
+			}
+			if (!m_sent_req_spawn) {
+				m_zone.Send(OP_ReqClientSpawn, nullptr, 0);
+				m_sent_req_spawn = true;
+				Trace("requested client spawn");
+			}
+		}
+		if ((app.opcode == OP_SendExpZonein || app.opcode == OP_WorldObjectsSentTitanium) && !m_echoed_exp) {
+			m_zone.Send(OP_SendExpZonein, nullptr, 0);
+			m_echoed_exp = true;
+		}
+		if (app.opcode == OP_WorldObjectsSentTitanium) {
+			m_zone.Send(OP_WorldObjectsSentTitanium, nullptr, 0);
+		}
+	}
+
+	if (m_phase == Phase::ZoneHandshake) {
+		if (m_seen_profile && !m_sent_req_new_zone) {
+			m_zone.Send(OP_ReqNewZone, nullptr, 0);
+			m_sent_req_new_zone = true;
+			Trace("requested new zone");
+		}
+		if (m_echoed_exp && !m_sent_ready) {
+			m_zone.Send(OP_ClientReady, nullptr, 0);
+			m_sent_ready = true;
+			FinishStep("zone_in");
+			BeginStep("stay");
+			m_phase = Phase::InZone;
+			m_zone_start = std::chrono::steady_clock::now();
+			m_last_move = m_zone_start;
+			if (m_cfg.send_who) {
+				Titanium::structs::Who_All_Struct who{};
+				who.wrace = 0xffffffff;
+				who.wclass = 0xffffffff;
+				who.lvllow = 0xffffffff;
+				who.lvlhigh = 0xffffffff;
+				who.gmlookup = 0xffffffff;
+				m_zone.Send(OP_WhoAllRequest, &who, sizeof(who));
+			}
+			if (m_cfg.send_say) {
+				const char *msg = "headless client online";
+				std::vector<char> buf(sizeof(ChannelMessage_Struct) + strlen(msg) + 1, 0);
+				auto *cm = reinterpret_cast<ChannelMessage_Struct *>(buf.data());
+				strncpy(cm->sender, m_cfg.character.c_str(), sizeof(cm->sender) - 1);
+				cm->language = 0;
+				cm->chan_num = 8; // say
+				memcpy(buf.data() + sizeof(ChannelMessage_Struct), msg, strlen(msg) + 1);
+				m_zone.Send(OP_ChannelMessage, buf.data(), buf.size());
+			}
+			Trace("zone ready");
+		}
+	}
+}
+
+void HeadlessBot::ParseOwnSpawn(const AppPacket &app)
+{
+	const size_t stride = sizeof(Titanium::structs::Spawn_Struct);
+	if (stride == 0 || app.payload.size() < stride) {
+		return;
+	}
+	const size_t count = app.payload.size() / stride;
+	for (size_t i = 0; i < count; ++i) {
+		const auto *sp = reinterpret_cast<const Titanium::structs::Spawn_Struct *>(app.payload.data() + i * stride);
+		std::string name(sp->name, strnlen(sp->name, 64));
+		if (name == m_cfg.character) {
+			m_spawn_id = static_cast<uint16_t>(sp->spawnId);
+			m_x = static_cast<float>(sp->x) / 8.0f;
+			m_y = static_cast<float>(sp->y) / 8.0f;
+			m_z = static_cast<float>(sp->z) / 8.0f;
+			Trace("own spawn id " + std::to_string(m_spawn_id));
+			return;
+		}
+	}
+}
+
+void HeadlessBot::SendPosition()
+{
+	m_x += m_walk_dir * 1.0f;
+	if (m_x > 20.0f || m_x < -20.0f) {
+		m_walk_dir = -m_walk_dir;
+	}
+	Titanium::structs::PlayerPositionUpdateClient_Struct upd{};
+	upd.spawn_id = m_spawn_id;
+	upd.sequence = ++m_move_seq;
+	upd.x_pos = m_x;
+	upd.y_pos = m_y;
+	upd.z_pos = m_z;
+	upd.heading = 0;
+	m_zone.Send(OP_ClientUpdate, &upd, sizeof(upd));
+}
+
+void HeadlessBot::BeginDisconnect()
+{
+	BeginStep("disconnect");
+	m_phase = Phase::Disconnect;
+	m_disconnect_start = std::chrono::steady_clock::now();
+	if (!m_logout_sent) {
+		m_zone.Send(OP_Logout, nullptr, 0);
+		m_logout_sent = true;
+	}
+}
