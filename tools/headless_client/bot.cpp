@@ -454,8 +454,9 @@ bool HeadlessBot::ParseServerList(const AppPacket &app)
 	}
 	m_server_id = pick->id;
 	m_world_host = pick->ip.empty() ? m_cfg.host : pick->ip;
-	Trace("selected world " + pick->name + " at " + m_world_host);
-	return m_server_id != 0;
+	Trace("selected world " + pick->name + " id " + std::to_string(m_server_id) + " at " + m_world_host);
+	// Unregistered local worlds can list with server id 0. Play still uses that id.
+	return !pick->name.empty() || !pick->ip.empty();
 }
 
 void HeadlessBot::SendPlay(uint32_t server_id)
