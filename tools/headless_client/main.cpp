@@ -24,8 +24,17 @@ void Usage()
 		<< "  --account S          single account name (overrides prefix+index)\n"
 		<< "  --count N            concurrent bots (default 1)\n"
 		<< "  --ramp N             bots started per second (default 5)\n"
-		<< "  --duration SEC       seconds to stay in zone (default 30)\n"
+		<< "  --duration SEC       seconds to stay in each zone (default 30)\n"
 		<< "  --zone NAME          require this zone short name\n"
+		<< "  --zones LIST         comma-separated zones to visit, e.g. qeynos,qeynos2,qeytoqrg\n"
+		<< "  --hops N             zone hops along the default Classic path (default 0)\n"
+		<< "  --walk-delta N       walk bound around spawn, in units (default 20)\n"
+		<< "  --db-host HOST       zone_points database host (default 127.0.0.1)\n"
+		<< "  --db-port N          zone_points database port (default 3306)\n"
+		<< "  --db-user USER       zone_points database user\n"
+		<< "  --db-password PASS   zone_points database password\n"
+		<< "  --db-name NAME       zone_points database name\n"
+		<< "  --maps-dir PATH      maps directory with water/*.wtr for zone-line arrival\n"
 		<< "  --server NAME        world long name; default is the first listed\n"
 		<< "  --json PATH          write summary JSON\n"
 		<< "  --who                send /who after zone-in\n"
@@ -97,6 +106,38 @@ std::string JsonEscape(const std::string &s)
 			base.duration_sec = std::atoi(need("--duration"));
 		} else if (a == "--zone") {
 			base.zone = need("--zone");
+		} else if (a == "--zones") {
+			std::string list = need("--zones");
+			std::string cur;
+			for (char c : list) {
+				if (c == ',') {
+					if (!cur.empty()) {
+						base.zones.push_back(cur);
+						cur.clear();
+					}
+				} else if (c != ' ') {
+					cur.push_back(c);
+				}
+			}
+			if (!cur.empty()) {
+				base.zones.push_back(cur);
+			}
+		} else if (a == "--hops") {
+			base.hops = std::atoi(need("--hops"));
+		} else if (a == "--walk-delta") {
+			base.walk_delta = static_cast<float>(std::atof(need("--walk-delta")));
+		} else if (a == "--db-host") {
+			base.db.host = need("--db-host");
+		} else if (a == "--db-port") {
+			base.db.port = std::atoi(need("--db-port"));
+		} else if (a == "--db-user") {
+			base.db.user = need("--db-user");
+		} else if (a == "--db-password") {
+			base.db.password = need("--db-password");
+		} else if (a == "--db-name") {
+			base.db.name = need("--db-name");
+		} else if (a == "--maps-dir") {
+			base.maps_dir = need("--maps-dir");
 		} else if (a == "--server") {
 			base.server_name = need("--server");
 		} else if (a == "--json") {
@@ -169,7 +210,7 @@ std::string JsonEscape(const std::string &s)
 	}
 
 	int failures = 0;
-	const char *steps[] = {"login", "server_select", "world", "character", "enter_world", "zone_in", "stay", "disconnect"};
+	const char *steps[] = {"login", "server_select", "world", "character", "enter_world", "zone_in", "stay", "zone_hop", "disconnect"};
 	std::string json = "{\n  \"protocol\": \"Titanium\",\n  \"count\": " + std::to_string(count) + ",\n  \"steps\": {\n";
 	for (size_t s = 0; s < sizeof(steps) / sizeof(steps[0]); ++s) {
 		int ok = 0;
@@ -200,7 +241,20 @@ std::string JsonEscape(const std::string &s)
 		}
 		json += "    {\"account\": \"" + JsonEscape(r.account) + "\", \"character\": \"" + JsonEscape(r.character)
 			+ "\", \"zone\": \"" + JsonEscape(r.zone) + "\", \"ok\": " + (r.ok ? "true" : "false")
-			+ ", \"error\": \"" + JsonEscape(r.error) + "\"}";
+			+ ", \"error\": \"" + JsonEscape(r.error) + "\""
+			+ ", \"spawn\": {\"x\": " + std::to_string(r.spawn_x) + ", \"y\": " + std::to_string(r.spawn_y)
+			+ ", \"z\": " + std::to_string(r.spawn_z) + "}"
+			+ ", \"final\": {\"x\": " + std::to_string(r.final_x) + ", \"y\": " + std::to_string(r.final_y)
+			+ ", \"z\": " + std::to_string(r.final_z) + "}"
+			+ ", \"walk_max_dist\": " + std::to_string(r.walk_max_dist)
+			+ ", \"visited_zones\": [";
+		for (size_t z = 0; z < r.visited_zones.size(); ++z) {
+			if (z) {
+				json += ", ";
+			}
+			json += "\"" + JsonEscape(r.visited_zones[z]) + "\"";
+		}
+		json += "]}";
 		json += (i + 1 == bots.size()) ? "\n" : ",\n";
 	}
 	json += "  ],\n  \"ok\": " + std::string(failures == 0 ? "true" : "false") + "\n}\n";

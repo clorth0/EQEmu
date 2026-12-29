@@ -212,15 +212,21 @@ def sample_point(zone_pid: int, world_pid: int, login_pid: int, seconds: float) 
     )
 
 
-def run_bots(binary: Path, password: str, count: int, duration: int, json_path: Path) -> dict:
+def run_bots(
+    binary: Path,
+    password: str,
+    count: int,
+    duration: int,
+    json_path: Path,
+    extra: list[str] | None = None,
+    account: str | None = None,
+) -> dict:
     cmd = [
         str(binary),
         "--host",
         "127.0.0.1",
         "--login-port",
         str(LOGIN_PORT),
-        "--account-prefix",
-        PREFIX,
         "--password",
         password,
         "--count",
@@ -229,21 +235,124 @@ def run_bots(binary: Path, password: str, count: int, duration: int, json_path: 
         "5",
         "--duration",
         str(duration),
-        "--zone",
-        ZONE,
         "--json",
         str(json_path),
+        "--verbose",
     ]
-    log(f"running headless_client count={count} duration={duration}")
+    if account:
+        cmd.extend(["--account", account])
+    else:
+        cmd.extend(["--account-prefix", PREFIX])
+    if extra:
+        cmd.extend(extra)
+    elif ZONE:
+        cmd.extend(["--zone", ZONE])
+    cmd.extend(
+        [
+            "--db-host",
+            "127.0.0.1",
+            "--db-port",
+            str(harness.DB_PORT),
+            "--db-user",
+            harness.DB_USER,
+            "--db-password",
+            harness.DB_PASS,
+            "--db-name",
+            harness.DB_NAME,
+            "--maps-dir",
+            str(harness.SERVER / "maps"),
+        ]
+    )
+    log(f"running headless_client count={count} duration={duration} extra={extra or []}")
     proc = subprocess.run(cmd, text=True, capture_output=True)
     summary = {}
     if json_path.exists():
         summary = json.loads(json_path.read_text(encoding="utf-8"))
     summary["exit_code"] = proc.returncode
     if proc.returncode != 0:
-        summary["stderr"] = (proc.stderr or "")[-2000:]
+        summary["stderr"] = (proc.stderr or "")[-4000:]
         summary["stdout_tail"] = (proc.stdout or "")[-1000:]
+        if proc.stderr:
+            log(proc.stderr[-2000:])
     return summary
+
+
+def verify_walk(summary: dict) -> dict:
+    """Confirm the bot walked a meaningful distance from a non-origin spawn."""
+    bots = summary.get("bots") or []
+    if not bots:
+        return {"ok": False, "error": "no bot rows in summary"}
+    bot = bots[0]
+    spawn = bot.get("spawn") or {}
+    spawn_x = float(spawn.get("x") or 0)
+    spawn_y = float(spawn.get("y") or 0)
+    walk_max = float(bot.get("walk_max_dist") or 0)
+    name = bot.get("character") or ""
+    row = harness.sql(
+        f"SELECT zone_id, x, y, z FROM character_data WHERE name='{name}'",
+        harness.DB_NAME,
+    ).strip()
+    parts = row.split("\t") if row else []
+    saved = {}
+    moved = 0.0
+    if len(parts) >= 3:
+        saved = {
+            "zone_id": int(float(parts[0])),
+            "x": float(parts[1]),
+            "y": float(parts[2]),
+            "z": float(parts[3]) if len(parts) > 3 else 0.0,
+        }
+        moved = ((saved["x"] - spawn_x) ** 2 + (saved["y"] - spawn_y) ** 2) ** 0.5
+    ok = (
+        bool(bot.get("ok"))
+        and abs(spawn_x) > 50
+        and walk_max >= 10
+        and moved >= 5
+    )
+    return {
+        "ok": ok,
+        "character": name,
+        "spawn_x": spawn_x,
+        "spawn_y": spawn_y,
+        "walk_max_dist": walk_max,
+        "saved": saved,
+        "saved_moved": moved,
+        "row": row,
+    }
+
+
+def zone_log_violations(zones: list[str]) -> list[str]:
+    hits = []
+    needles = ("MQZone", "CheatDetected", "Closest zone point")
+    for zone in zones:
+        path = harness.OUT / "logs" / f"headless-{zone}.log"
+        if not path.exists():
+            hits.append(f"missing zone log {path.name}")
+            continue
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if any(n in line for n in needles):
+                hits.append(f"{zone}: {line.strip()}")
+    return hits
+
+
+def verify_hops(summary: dict, zone_list: str) -> dict:
+    expected = [z.strip() for z in zone_list.split(",") if z.strip()]
+    bots = summary.get("bots") or []
+    if not bots:
+        return {"ok": False, "error": "no bot rows in hop summary", "expected": expected}
+    bot = bots[0]
+    visited = bot.get("visited_zones") or []
+    violations = zone_log_violations(expected)
+    ok = bool(bot.get("ok")) and visited == expected and not violations
+    return {
+        "ok": ok,
+        "expected": expected,
+        "visited_zones": visited,
+        "final_zone": bot.get("zone"),
+        "error": bot.get("error"),
+        "client_ok": bot.get("ok"),
+        "cheat_or_zoneline_warnings": violations,
+    }
 
 
 def main() -> int:
@@ -253,8 +362,11 @@ def main() -> int:
 
     smoke = args.smoke or os.environ.get("HEADLESS_SMOKE") == "1"
     max_players = 1 if smoke else MAX_PLAYERS
-    duration = 20 if smoke else LOAD_SECONDS
+    # 12 seconds is 24 walk ticks. The bot turns at spawn±20, so logout lands
+    # about 16 units from spawn instead of completing a full out-and-back.
+    duration = 12 if smoke else LOAD_SECONDS
     points = [0, 1] if smoke else [n for n in (0, 1, 10, 50) if n <= max_players]
+    hop_zones = os.environ.get("HEADLESS_ZONES", "qeynos,qeynos2,qeytoqrg")
 
     harness.OUT.mkdir(parents=True, exist_ok=True)
     bindir = harness.bin_dir()
@@ -271,6 +383,11 @@ def main() -> int:
     harness.run_database_updates(bindir)
     ensure_login_schema()
     ensure_zone_maps(ZONE)
+    if smoke:
+        for extra_zone in hop_zones.split(","):
+            extra_zone = extra_zone.strip()
+            if extra_zone:
+                ensure_zone_maps(extra_zone)
     harness.run_shared_memory(bindir, digest)
     client = ensure_headless_build(bindir)
 
@@ -297,9 +414,28 @@ def main() -> int:
         procs.append(world)
         zone, _boot = harness.boot_zone(bindir, ZONE, ZONE_PORT, "headless")
         procs.append(zone)
+        hop_procs = []
+        if smoke:
+            port = ZONE_PORT + 1
+            for extra_zone in hop_zones.split(","):
+                extra_zone = extra_zone.strip()
+                if not extra_zone or extra_zone == ZONE:
+                    continue
+                extra, _ = harness.boot_zone(bindir, extra_zone, port, "headless")
+                hop_procs.append(extra)
+                procs.append(extra)
+                port += 1
         time.sleep(2)
 
         create_accounts(bindir, max(points), password)
+        if smoke:
+            # A previous hop run leaves the character in the last zone. Put it
+            # back in South Qeynos so the walk check still starts from spawn.
+            harness.sql(
+                "UPDATE character_data SET zone_id=1, zone_instance=0, x=-510, y=57, z=3.75 "
+                "WHERE name='Hcxqaa'",
+                harness.DB_NAME,
+            )
 
         for n in points:
             if n == 0:
@@ -320,7 +456,8 @@ def main() -> int:
 
             thread = threading.Thread(target=_sample)
             thread.start()
-            summary = run_bots(client, password, n, duration, json_path)
+            extra = ["--zone", ZONE, "--walk-delta", "20"]
+            summary = run_bots(client, password, n, duration, json_path, extra=extra)
             thread.join()
             results["bots"][str(n)] = summary
             results["points"][str(n)] = holder.get("sample")
@@ -328,6 +465,30 @@ def main() -> int:
             if not summary.get("ok"):
                 results["ok"] = False
                 break
+            if smoke:
+                walk = verify_walk(summary)
+                results["walk"] = walk
+                log(f"walk check: {walk}")
+                if not walk.get("ok"):
+                    results["ok"] = False
+                    break
+                time.sleep(4)
+                hop_json = harness.OUT / "headless-hops.json"
+                hop_summary = run_bots(
+                    client,
+                    password,
+                    1,
+                    8,
+                    hop_json,
+                    extra=["--zones", hop_zones, "--walk-delta", "20"],
+                    account=f"{PREFIX}1",
+                )
+                hops = verify_hops(hop_summary, hop_zones)
+                results["hops"] = {"summary": hop_summary, "check": hops}
+                log(f"hop check: {hops}")
+                if not hops.get("ok"):
+                    results["ok"] = False
+                    break
             # Let the zone drop clients before the next point.
             time.sleep(8)
             results.setdefault("after_disconnect", {})[str(n)] = sample_point(
