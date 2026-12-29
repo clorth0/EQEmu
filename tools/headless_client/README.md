@@ -82,8 +82,16 @@ Useful flags:
 | `--server` | World long name; default is the first server in the list |
 | `--json` | Write the summary |
 | `--who` / `--say` | Optional chat after zone-in |
+| `--combat` | After zone-in, walk to nearby attackable NPCs and melee them. Off by default |
+| `--combat-radius` | Search radius for the next NPC, default 400 units |
+| `--max-kills` | Stop combat after this many kills, default 3 |
+| `--combat-duration` | Stop combat after this many seconds, default 20 |
 
 Each bot logs in, selects a world, creates a Human warrior named from the bot index if that character is missing, enters the world, finishes the zone handshake through `OP_ClientReady`, walks back and forth within `--walk-delta` of the spawn point, then either logs out or requests the next zone.
+
+`--combat` replaces that idle walk. The client learns NPCs from `OP_ZoneSpawns` / `OP_NewSpawn`, picks the nearest attackable NPC inside `--combat-radius`, walks there with the same `OP_ClientUpdate` steps used for zone lines, faces it, sends Titanium `OP_TargetMouse` (`0x6c47`), `OP_Consider` (`0x65ca`), and `OP_AutoAttack` (`0x5e55`, 4-byte on/off). Melee swings are server-side once auto-attack is on; the client keeps sending position updates every 500 ms and stays inside melee range. When the target dies it picks the next NPC until `--max-kills` or `--combat-duration`. Merchants, bankers, guildmasters, pets, corpses, players, city guards, and NPCs more than 8 levels above the character are skipped. If the character dies, the client echoes `OP_Death`, records the death, and disconnects so the loop cannot hang. Spellcasting, grouping, and loot are out of scope.
+
+The `--json` summary adds a `combat` object with NPCs engaged, kills, damage dealt, starting and ending XP when the client saw profile or `OP_ExpUpdate` values, and any anti-cheat text (`MQWarp`, `MQGhost`, `MQZone`, `CheatDetected`) that arrived on a chat opcode.
 
 The walk is relative to the position recorded at zone-in. South Qeynos spawn x is about -510, so an absolute ±20 bound never left the spawn tile.
 

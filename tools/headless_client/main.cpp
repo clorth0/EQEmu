@@ -39,6 +39,10 @@ void Usage()
 		<< "  --json PATH          write summary JSON\n"
 		<< "  --who                send /who after zone-in\n"
 		<< "  --say                send a say message after zone-in\n"
+		<< "  --combat             melee nearest attackable NPCs after zone-in (off by default)\n"
+		<< "  --combat-radius N    search radius in units (default 400)\n"
+		<< "  --max-kills N        stop combat after this many kills (default 3)\n"
+		<< "  --combat-duration SEC  stop combat after this many seconds (default 20)\n"
 		<< "  --verbose            log each bot step\n";
 }
 
@@ -146,6 +150,14 @@ std::string JsonEscape(const std::string &s)
 			base.send_who = true;
 		} else if (a == "--say") {
 			base.send_say = true;
+		} else if (a == "--combat") {
+			base.combat.enabled = true;
+		} else if (a == "--combat-radius") {
+			base.combat.radius = static_cast<float>(std::atof(need("--combat-radius")));
+		} else if (a == "--max-kills") {
+			base.combat.max_kills = std::atoi(need("--max-kills"));
+		} else if (a == "--combat-duration") {
+			base.combat.duration_sec = std::atoi(need("--combat-duration"));
 		} else if (a == "--verbose") {
 			base.verbose = true;
 		} else {
@@ -210,7 +222,7 @@ std::string JsonEscape(const std::string &s)
 	}
 
 	int failures = 0;
-	const char *steps[] = {"login", "server_select", "world", "character", "enter_world", "zone_in", "stay", "zone_hop", "disconnect"};
+	const char *steps[] = {"login", "server_select", "world", "character", "enter_world", "zone_in", "stay", "combat", "zone_hop", "disconnect"};
 	std::string json = "{\n  \"protocol\": \"Titanium\",\n  \"count\": " + std::to_string(count) + ",\n  \"steps\": {\n";
 	for (size_t s = 0; s < sizeof(steps) / sizeof(steps[0]); ++s) {
 		int ok = 0;
@@ -254,7 +266,34 @@ std::string JsonEscape(const std::string &s)
 			}
 			json += "\"" + JsonEscape(r.visited_zones[z]) + "\"";
 		}
-		json += "]}";
+		json += "]";
+		if (r.combat_enabled) {
+			json += ", \"combat\": {\"npcs_engaged\": " + std::to_string(r.combat.npcs_engaged)
+				+ ", \"kills\": " + std::to_string(r.combat.kills)
+				+ ", \"damage_dealt\": " + std::to_string(r.combat.damage_dealt)
+				+ ", \"died\": " + std::string(r.combat.died ? "true" : "false")
+				+ ", \"anticheat_triggered\": " + std::string(r.combat.anticheat_triggered ? "true" : "false")
+				+ ", \"xp_start\": " + (r.combat.have_xp_start ? std::to_string(r.combat.xp_start) : "null")
+				+ ", \"xp_end\": " + (r.combat.have_xp_end ? std::to_string(r.combat.xp_end) : "null")
+				+ ", \"xp_bar_start\": " + (r.combat.have_xp_bar_start ? std::to_string(r.combat.xp_bar_start) : "null")
+				+ ", \"xp_bar_end\": " + (r.combat.have_xp_bar_end ? std::to_string(r.combat.xp_bar_end) : "null")
+				+ ", \"engaged\": [";
+			for (size_t n = 0; n < r.combat.engaged_names.size(); ++n) {
+				if (n) {
+					json += ", ";
+				}
+				json += "\"" + JsonEscape(r.combat.engaged_names[n]) + "\"";
+			}
+			json += "], \"anticheat_events\": [";
+			for (size_t n = 0; n < r.combat.anticheat_events.size(); ++n) {
+				if (n) {
+					json += ", ";
+				}
+				json += "\"" + JsonEscape(r.combat.anticheat_events[n]) + "\"";
+			}
+			json += "]}";
+		}
+		json += "}";
 		json += (i + 1 == bots.size()) ? "\n" : ",\n";
 	}
 	json += "  ],\n  \"ok\": " + std::string(failures == 0 ? "true" : "false") + "\n}\n";

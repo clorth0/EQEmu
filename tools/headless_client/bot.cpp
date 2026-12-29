@@ -51,6 +51,20 @@ constexpr uint16_t OP_Logout = 0x61ff;
 constexpr uint16_t OP_LogoutReply = 0x3cdc;
 constexpr uint16_t OP_ZoneChange = 0x5dd8;
 constexpr uint16_t OP_RequestClientZoneChange = 0x7834;
+constexpr uint16_t OP_AutoAttack = 0x5e55;
+constexpr uint16_t OP_TargetMouse = 0x6c47;
+constexpr uint16_t OP_Consider = 0x65ca;
+constexpr uint16_t OP_Death = 0x6160;
+constexpr uint16_t OP_Damage = 0x5c78;
+constexpr uint16_t OP_ExpUpdate = 0x5ecd;
+constexpr uint16_t OP_NewSpawn = 0x1860;
+constexpr uint16_t OP_DeleteSpawn = 0x55bc;
+constexpr uint16_t OP_MobHealth = 0x0695;
+constexpr uint16_t OP_HPUpdate = 0x3bcf;
+constexpr uint16_t OP_BecomeCorpse = 0x4dbc;
+constexpr uint16_t OP_SpecialMesg = 0x2372;
+constexpr uint16_t OP_SimpleMessage = 0x673c;
+constexpr uint16_t OP_FormattedMessage = 0x5a48;
 
 // OP_WorldObjectsSent is 0x5f48 in patch_Titanium.conf. Keep the constant honest.
 constexpr uint16_t OP_WorldObjectsSentTitanium = 0x5f48;
@@ -159,9 +173,11 @@ std::vector<std::string> DefaultPathFrom(const std::string &start, int hops)
 
 HeadlessBot::HeadlessBot(BotConfig cfg)
 	: m_cfg(std::move(cfg))
+	, m_combat(m_cfg.combat)
 {
 	m_result.account = m_cfg.account;
 	m_result.character = m_cfg.character;
+	m_result.combat_enabled = m_cfg.combat.enabled;
 }
 
 void HeadlessBot::Trace(const std::string &msg) const
@@ -203,6 +219,9 @@ void HeadlessBot::Fail(const std::string &step, const std::string &error)
 	r.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m_step_start).count();
 	r.error = error;
 	m_result.steps[step] = r;
+	if (m_cfg.combat.enabled) {
+		m_result.combat = m_combat.Stats();
+	}
 	m_result.ok = false;
 	m_result.error = step + ": " + error;
 	m_phase = Phase::Failed;
@@ -712,6 +731,21 @@ void HeadlessBot::TickZone()
 	}
 	if (m_phase == Phase::InZone) {
 		auto now = std::chrono::steady_clock::now();
+		if (m_cfg.combat.enabled) {
+			if (m_zone.Closed()) {
+				if (m_combat.Stats().died) {
+					FinishStay();
+				} else {
+					Fail("combat", "zone connection closed during combat");
+				}
+				return;
+			}
+			if (now - m_last_move > std::chrono::milliseconds(500)) {
+				TickCombat();
+				m_last_move = now;
+			}
+			return;
+		}
 		if (now - m_last_move > std::chrono::milliseconds(500)) {
 			SendPosition();
 			m_last_move = now;
@@ -746,6 +780,10 @@ void HeadlessBot::HandleZonePacket(const AppPacket &app)
 {
 	if (app.opcode == OP_LogoutReply) {
 		m_logout_reply = true;
+	}
+	if (m_cfg.combat.enabled) {
+		HandleCombatPacket(app);
+		ScanAntiCheatText(app);
 	}
 	if (m_phase == Phase::ZoneChangeWait && app.opcode == OP_ZoneChange) {
 		if (app.payload.size() < sizeof(Titanium::structs::ZoneChange_Struct)) {
@@ -788,9 +826,17 @@ void HeadlessBot::HandleZonePacket(const AppPacket &app)
 	if (m_phase == Phase::ZoneHandshake || m_phase == Phase::InZone) {
 		if (app.opcode == OP_PlayerProfile) {
 			m_seen_profile = true;
+			if (app.payload.size() >= sizeof(Titanium::structs::PlayerProfile_Struct)) {
+				const auto *pp = reinterpret_cast<const Titanium::structs::PlayerProfile_Struct *>(app.payload.data());
+				m_level = pp->level ? pp->level : 1;
+				m_combat.NoteXp(pp->exp);
+			}
 		}
-		if (app.opcode == OP_ZoneSpawns || app.opcode == OP_ZoneEntry) {
+		if (app.opcode == OP_ZoneSpawns || app.opcode == OP_ZoneEntry || app.opcode == OP_NewSpawn) {
 			ParseOwnSpawn(app);
+			if (m_cfg.combat.enabled) {
+				ParseZoneSpawns(app);
+			}
 		}
 		if (app.opcode == OP_NewZone && app.payload.size() >= 96) {
 			m_result.zone.assign(app.payload.data() + 64, strnlen(app.payload.data() + 64, 32));
@@ -833,7 +879,7 @@ void HeadlessBot::HandleZonePacket(const AppPacket &app)
 			m_zone.Send(OP_ClientReady, nullptr, 0);
 			m_sent_ready = true;
 			FinishStep("zone_in");
-			BeginStep("stay");
+			BeginStep(m_cfg.combat.enabled ? "combat" : "stay");
 			m_phase = Phase::InZone;
 			m_zone_start = std::chrono::steady_clock::now();
 			m_last_move = m_zone_start;
@@ -857,6 +903,12 @@ void HeadlessBot::HandleZonePacket(const AppPacket &app)
 				m_zone.Send(OP_ChannelMessage, buf.data(), buf.size());
 			}
 			RecordSpawnOrigin();
+			if (m_cfg.combat.enabled && !m_combat_started) {
+				m_combat.SetSelf(m_spawn_id, m_level, m_x, m_y, m_z);
+				m_combat.Start();
+				m_combat_started = true;
+				Trace("combat mode started");
+			}
 			if (m_result.visited_zones.empty() || m_result.visited_zones.back() != m_result.zone) {
 				m_result.visited_zones.push_back(m_result.zone);
 			}
@@ -883,9 +935,11 @@ void HeadlessBot::ParseOwnSpawn(const AppPacket &app)
 			m_x = static_cast<float>(sp->x) / 8.0f;
 			m_y = static_cast<float>(sp->y) / 8.0f;
 			m_z = static_cast<float>(sp->z) / 8.0f;
+			m_level = sp->level ? sp->level : m_level;
 			if (m_move_seq == 0) {
 				RecordSpawnOrigin();
 			}
+			m_combat.SetSelf(m_spawn_id, m_level, m_x, m_y, m_z);
 			Trace("own spawn id " + std::to_string(m_spawn_id) + " at " + std::to_string(m_x) + "," + std::to_string(m_y));
 			return;
 		}
@@ -916,7 +970,7 @@ void HeadlessBot::SendPositionUpdate()
 	upd.x_pos = m_x;
 	upd.y_pos = m_y;
 	upd.z_pos = m_z;
-	upd.heading = 0;
+	upd.heading = static_cast<uint16_t>(static_cast<int>(m_heading * 4.0f) & 0x0fff);
 	m_zone.Send(OP_ClientUpdate, &upd, sizeof(upd));
 }
 
@@ -1067,6 +1121,9 @@ void HeadlessBot::ResetZoneHandshake()
 	m_zone_line_ready = false;
 	m_zone_boot_retries = 0;
 	m_zone_retry_at = {};
+	m_combat_started = false;
+	m_death_acked = false;
+	m_heading = 0;
 }
 
 bool HeadlessBot::ResolveZonePath()
@@ -1116,11 +1173,20 @@ std::string HeadlessBot::NextHopZone() const
 
 void HeadlessBot::FinishStay()
 {
-	FinishStep("stay");
+	if (m_cfg.combat.enabled) {
+		m_result.combat = m_combat.Stats();
+		FinishStep("combat");
+	} else {
+		FinishStep("stay");
+	}
 	m_result.final_x = m_x;
 	m_result.final_y = m_y;
 	m_result.final_z = m_z;
 	m_result.walk_max_dist = m_walk_max_dist;
+	if (m_cfg.combat.enabled && m_result.combat.died) {
+		BeginDisconnect();
+		return;
+	}
 	if (HasNextHop()) {
 		BeginZoneHop();
 		return;
@@ -1179,4 +1245,216 @@ void HeadlessBot::BeginDisconnect()
 		m_zone.Send(OP_Logout, nullptr, 0);
 		m_logout_sent = true;
 	}
+}
+
+void HeadlessBot::ParseZoneSpawns(const AppPacket &app)
+{
+	const size_t stride = sizeof(Titanium::structs::Spawn_Struct);
+	if (stride == 0 || app.payload.size() < stride) {
+		return;
+	}
+	const size_t count = app.payload.size() / stride;
+	for (size_t i = 0; i < count; ++i) {
+		const auto *sp = reinterpret_cast<const Titanium::structs::Spawn_Struct *>(app.payload.data() + i * stride);
+		CombatSpawn cs;
+		cs.id = static_cast<uint16_t>(sp->spawnId);
+		cs.name.assign(sp->name, strnlen(sp->name, 64));
+		cs.npc = sp->NPC;
+		cs.class_id = sp->class_;
+		cs.bodytype = sp->bodytype;
+		cs.level = sp->level;
+		cs.hp_pct = sp->curHp;
+		cs.invis = sp->invis;
+		cs.pet_owner = sp->petOwnerId;
+		cs.is_pet = sp->is_pet;
+		cs.x = static_cast<float>(sp->x) / 8.0f;
+		cs.y = static_cast<float>(sp->y) / 8.0f;
+		cs.z = static_cast<float>(sp->z) / 8.0f;
+		cs.dead = (sp->NPC == 2 || sp->NPC == 3 || sp->curHp == 0);
+		m_combat.UpsertSpawn(cs);
+	}
+}
+
+void HeadlessBot::SendTarget(uint16_t spawn_id)
+{
+	ClientTarget_Struct t{};
+	t.new_target = spawn_id;
+	m_zone.Send(OP_TargetMouse, &t, sizeof(t));
+	Trace("target spawn " + std::to_string(spawn_id));
+}
+
+void HeadlessBot::SendConsider(uint16_t spawn_id)
+{
+	Consider_Struct con{};
+	con.playerid = m_spawn_id;
+	con.targetid = spawn_id;
+	m_zone.Send(OP_Consider, &con, sizeof(con));
+	Trace("consider spawn " + std::to_string(spawn_id));
+}
+
+void HeadlessBot::SendAutoAttack(bool on)
+{
+	uint32_t flag = on ? 1 : 0;
+	m_zone.Send(OP_AutoAttack, &flag, sizeof(flag));
+	Trace(on ? "auto attack on" : "auto attack off");
+}
+
+void HeadlessBot::SendDeathAck()
+{
+	if (m_death_acked) {
+		return;
+	}
+	Death_Struct ds{};
+	ds.spawn_id = m_spawn_id;
+	ds.killer_id = 0;
+	ds.corpseid = m_spawn_id;
+	ds.attack_skill = 28; // hand to hand; Handle_OP_Death rejects skill ids above HIGHEST_SKILL
+	m_zone.Send(OP_Death, &ds, sizeof(ds));
+	m_death_acked = true;
+	Trace("acked own death");
+}
+
+void HeadlessBot::ScanAntiCheatText(const AppPacket &app)
+{
+	if (app.payload.empty()) {
+		return;
+	}
+	if (app.opcode != OP_ChannelMessage && app.opcode != OP_SpecialMesg
+		&& app.opcode != OP_SimpleMessage && app.opcode != OP_FormattedMessage) {
+		return;
+	}
+	std::string text(app.payload.data(), app.payload.size());
+	for (char &c : text) {
+		if (static_cast<unsigned char>(c) < 32 || static_cast<unsigned char>(c) > 126) {
+			c = ' ';
+		}
+	}
+	m_combat.NoteText(text);
+}
+
+void HeadlessBot::HandleCombatPacket(const AppPacket &app)
+{
+	if (app.opcode == OP_ClientUpdate && app.payload.size() >= sizeof(Titanium::structs::PlayerPositionUpdateServer_Struct)) {
+		const auto *upd = reinterpret_cast<const Titanium::structs::PlayerPositionUpdateServer_Struct *>(app.payload.data());
+		if (upd->spawn_id != m_spawn_id) {
+			m_combat.UpdateSpawnPosition(
+				upd->spawn_id,
+				static_cast<float>(upd->x_pos) / 8.0f,
+				static_cast<float>(upd->y_pos) / 8.0f,
+				static_cast<float>(upd->z_pos) / 8.0f
+			);
+		}
+		return;
+	}
+	if (app.opcode == OP_DeleteSpawn && app.payload.size() >= sizeof(Titanium::structs::DeleteSpawn_Struct)) {
+		const auto *ds = reinterpret_cast<const Titanium::structs::DeleteSpawn_Struct *>(app.payload.data());
+		m_combat.RemoveSpawn(static_cast<uint16_t>(ds->spawn_id));
+		return;
+	}
+	if (app.opcode == OP_Damage && app.payload.size() >= sizeof(CombatDamage_Struct)) {
+		const auto *dmg = reinterpret_cast<const CombatDamage_Struct *>(app.payload.data());
+		m_combat.NoteDamage(dmg->source, dmg->target, dmg->damage);
+		return;
+	}
+	if (app.opcode == OP_Death && app.payload.size() >= sizeof(Death_Struct)) {
+		const auto *ds = reinterpret_cast<const Death_Struct *>(app.payload.data());
+		m_combat.NoteDeath(ds->spawn_id, ds->killer_id);
+		if (ds->spawn_id == m_spawn_id) {
+			SendDeathAck();
+		}
+		return;
+	}
+	if (app.opcode == OP_BecomeCorpse && app.payload.size() >= sizeof(BecomeCorpse_Struct)) {
+		const auto *bc = reinterpret_cast<const BecomeCorpse_Struct *>(app.payload.data());
+		if (bc->spawn_id == m_spawn_id) {
+			m_combat.NoteOwnDeath();
+			SendDeathAck();
+		} else {
+			m_combat.MarkDead(static_cast<uint16_t>(bc->spawn_id));
+		}
+		return;
+	}
+	if (app.opcode == OP_ExpUpdate && app.payload.size() >= sizeof(ExpUpdate_Struct)) {
+		const auto *eu = reinterpret_cast<const ExpUpdate_Struct *>(app.payload.data());
+		m_combat.NoteXpBar(eu->exp);
+		return;
+	}
+	if (app.opcode == OP_MobHealth && app.payload.size() >= sizeof(MobHealth_Struct)) {
+		const auto *hp = reinterpret_cast<const MobHealth_Struct *>(app.payload.data());
+		if (hp->hp == 0) {
+			m_combat.MarkDead(hp->entity_id);
+		}
+		return;
+	}
+}
+
+void HeadlessBot::StepToward(float dest_x, float dest_y, float dest_z)
+{
+	m_heading = CombatController::HeadingTo(m_x, m_y, dest_x, dest_y);
+	const float dx = dest_x - m_x;
+	const float dy = dest_y - m_y;
+	const float dz = dest_z - m_z;
+	const float dist = std::sqrt(dx * dx + dy * dy);
+	const float step = m_cfg.combat.walk_step > 0 ? m_cfg.combat.walk_step : 15.0f;
+	if (dist <= step) {
+		m_x = dest_x;
+		m_y = dest_y;
+		m_z = dest_z;
+	} else if (dist > 0) {
+		m_x += dx / dist * step;
+		m_y += dy / dist * step;
+		m_z += dz / dist * step;
+	}
+	const float from_spawn_x = m_x - m_spawn_x;
+	const float from_spawn_y = m_y - m_spawn_y;
+	const float walked = std::sqrt(from_spawn_x * from_spawn_x + from_spawn_y * from_spawn_y);
+	if (walked > m_walk_max_dist) {
+		m_walk_max_dist = walked;
+	}
+	m_result.walk_max_dist = m_walk_max_dist;
+	m_combat.SetSelfPosition(m_x, m_y, m_z);
+	SendPositionUpdate();
+}
+
+void HeadlessBot::TickCombat()
+{
+	if (!m_combat_started) {
+		m_combat.SetSelf(m_spawn_id, m_level, m_x, m_y, m_z);
+		m_combat.Start();
+		m_combat_started = true;
+	}
+	m_combat.SetSelfPosition(m_x, m_y, m_z);
+	const double stayed = std::chrono::duration<double>(std::chrono::steady_clock::now() - m_zone_start).count();
+	CombatIntent intent = m_combat.Tick(stayed);
+	if (intent.send_death_ack) {
+		SendDeathAck();
+	}
+	if (intent.send_auto_attack_off) {
+		SendAutoAttack(false);
+	}
+	if (intent.send_target) {
+		SendTarget(intent.target_id);
+	}
+	if (intent.send_consider) {
+		SendConsider(intent.target_id);
+	}
+	if (intent.send_auto_attack_on) {
+		SendAutoAttack(true);
+	}
+	if (intent.finished) {
+		m_result.combat = m_combat.Stats();
+		Trace(std::string("combat finished phase ") + CombatController::PhaseName(intent.phase)
+			+ " kills " + std::to_string(m_result.combat.kills)
+			+ (m_result.combat.died ? " died" : ""));
+		FinishStay();
+		return;
+	}
+	if (intent.moving) {
+		StepToward(intent.dest_x, intent.dest_y, intent.dest_z);
+		return;
+	}
+	if (intent.target_id != 0) {
+		m_heading = intent.heading;
+	}
+	SendPositionUpdate();
 }

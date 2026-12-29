@@ -1,5 +1,6 @@
 #pragma once
 
+#include "combat.h"
 #include "session.h"
 #include "water_zone.h"
 #include "zone_points.h"
@@ -28,6 +29,7 @@ struct BotConfig {
 	bool send_who = false;
 	bool send_say = false;
 	bool verbose = false;
+	CombatConfig combat;
 };
 
 struct StepResult {
@@ -59,6 +61,8 @@ struct BotResult {
 	bool ok = false;
 	std::string error;
 	std::map<std::string, StepResult> steps;
+	CombatStats combat;
+	bool combat_enabled = false;
 };
 
 class HeadlessBot {
@@ -117,6 +121,15 @@ private:
 	void SendCharCreate();
 	void SendZoneEntry();
 	void SendPosition();
+	void TickCombat();
+	void StepToward(float dest_x, float dest_y, float dest_z);
+	void HandleCombatPacket(const AppPacket &app);
+	void ParseZoneSpawns(const AppPacket &app);
+	void SendTarget(uint16_t spawn_id);
+	void SendConsider(uint16_t spawn_id);
+	void SendAutoAttack(bool on);
+	void SendDeathAck();
+	void ScanAntiCheatText(const AppPacket &app);
 	void BeginDisconnect();
 	void BeginZoneHop();
 	void SendZoneChange(uint16_t zone_id);
@@ -169,6 +182,8 @@ private:
 	float m_x = 0;
 	float m_y = 0;
 	float m_z = 0;
+	float m_heading = 0;
+	uint8_t m_level = 1;
 	float m_spawn_x = 0;
 	float m_spawn_y = 0;
 	float m_spawn_z = 0;
@@ -189,4 +204,7 @@ private:
 	bool m_zone_line_ready = false;
 	int m_zone_boot_retries = 0;
 	std::chrono::steady_clock::time_point m_zone_retry_at{};
+	CombatController m_combat;
+	bool m_combat_started = false;
+	bool m_death_acked = false;
 };
