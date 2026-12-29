@@ -44,6 +44,13 @@ HeadlessSession::~HeadlessSession()
 
 bool HeadlessSession::Connect(const std::string &host, int port)
 {
+	Close();
+	m_conn.reset();
+	m_mgr.reset();
+	m_inbox.clear();
+	m_error.clear();
+	m_closed = false;
+
 	std::string ip;
 	if (!ResolveIPv4(host, ip)) {
 		m_error = "could not resolve host " + host;

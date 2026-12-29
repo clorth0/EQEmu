@@ -1,14 +1,17 @@
 #include "bot.h"
 
 #include "crypt.h"
+#include "common/eq_constants.h"
 #include "common/eq_packet_structs.h"
 #include "common/patches/titanium_structs.h"
 #include "loginserver/login_types.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <unordered_map>
 
 namespace {
 
@@ -46,6 +49,8 @@ constexpr uint16_t OP_ChannelMessage = 0x1004;
 constexpr uint16_t OP_WhoAllRequest = 0x5cdd;
 constexpr uint16_t OP_Logout = 0x61ff;
 constexpr uint16_t OP_LogoutReply = 0x3cdc;
+constexpr uint16_t OP_ZoneChange = 0x5dd8;
+constexpr uint16_t OP_RequestClientZoneChange = 0x7834;
 
 // OP_WorldObjectsSent is 0x5f48 in patch_Titanium.conf. Keep the constant honest.
 constexpr uint16_t OP_WorldObjectsSentTitanium = 0x5f48;
@@ -73,6 +78,81 @@ uint32_t ReadU32(const char *data, size_t len, size_t &off)
 	memcpy(&v, data + off, 4);
 	off += 4;
 	return v;
+}
+
+uint16_t ZoneIdFromShortName(const std::string &name)
+{
+	static const std::unordered_map<std::string, uint16_t> kIds = {
+		{"qeynos", Zones::QEYNOS},
+		{"qeynos2", Zones::QEYNOS2},
+		{"qrg", Zones::QRG},
+		{"qeytoqrg", Zones::QEYTOQRG},
+		{"qcat", Zones::QCAT},
+		{"blackburrow", Zones::BLACKBURROW},
+		{"qey2hh1", Zones::QEY2HH1},
+		{"highpass", Zones::HIGHPASS},
+		{"highkeep", Zones::HIGHKEEP},
+	};
+	auto it = kIds.find(name);
+	return it == kIds.end() ? 0 : it->second;
+}
+
+// Classic zone-line neighbours used when --hops is set without --zones.
+// qeynos <-> qeynos2 <-> qeytoqrg is the South Qeynos city exit path.
+const std::vector<std::string> &ClassicNeighbours(const std::string &zone)
+{
+	static const std::unordered_map<std::string, std::vector<std::string>> kAdj = {
+		{"qeynos", {"qeynos2", "qcat"}},
+		{"qeynos2", {"qeynos", "qeytoqrg", "qcat"}},
+		{"qeytoqrg", {"qeynos2", "qrg", "blackburrow", "qey2hh1"}},
+		{"qrg", {"qeytoqrg"}},
+		{"qcat", {"qeynos", "qeynos2"}},
+		{"blackburrow", {"qeytoqrg"}},
+		{"qey2hh1", {"qeytoqrg"}},
+	};
+	static const std::vector<std::string> kEmpty;
+	auto it = kAdj.find(zone);
+	return it == kAdj.end() ? kEmpty : it->second;
+}
+
+std::vector<std::string> DefaultPathFrom(const std::string &start, int hops)
+{
+	std::vector<std::string> path;
+	if (start.empty() || hops <= 0) {
+		return path;
+	}
+	path.push_back(start);
+	std::string current = start;
+	std::string previous;
+	for (int i = 0; i < hops; ++i) {
+		const auto &nbrs = ClassicNeighbours(current);
+		std::string next;
+		// Prefer the documented outbound Qeynos path when it is available.
+		if (current == "qeynos" && previous != "qeynos2") {
+			next = "qeynos2";
+		} else if (current == "qeynos2" && previous != "qeytoqrg") {
+			next = "qeytoqrg";
+		} else if (current == "qeytoqrg" && previous != "qey2hh1") {
+			next = "qey2hh1";
+		} else {
+			for (const auto &n : nbrs) {
+				if (n != previous) {
+					next = n;
+					break;
+				}
+			}
+			if (next.empty() && !nbrs.empty()) {
+				next = nbrs.front();
+			}
+		}
+		if (next.empty()) {
+			break;
+		}
+		previous = current;
+		current = next;
+		path.push_back(current);
+	}
+	return path;
 }
 
 } // namespace
@@ -161,11 +241,14 @@ void HeadlessBot::Tick()
 	case Phase::NameApproval:
 	case Phase::CharCreate:
 	case Phase::EnterWorld:
+	case Phase::WorldZoningConnect:
+	case Phase::WorldZoning:
 		TickWorld();
 		break;
 	case Phase::ZoneConnect:
 	case Phase::ZoneHandshake:
 	case Phase::InZone:
+	case Phase::ZoneChangeWait:
 	case Phase::Disconnect:
 		TickZone();
 		break;
@@ -385,14 +468,20 @@ void HeadlessBot::SendPlay(uint32_t server_id)
 
 void HeadlessBot::TickWorld()
 {
-	if (m_phase == Phase::WorldConnect) {
+	if (m_phase == Phase::WorldConnect || m_phase == Phase::WorldZoningConnect) {
 		if (m_world.Connected()) {
-			BeginStep("world");
-			SendWorldLogin();
-			m_phase = Phase::WorldLogin;
+			if (m_phase == Phase::WorldZoningConnect) {
+				SendWorldLogin(true);
+				m_phase = Phase::WorldZoning;
+				m_zoning_enter_sent = false;
+			} else {
+				BeginStep("world");
+				SendWorldLogin(false);
+				m_phase = Phase::WorldLogin;
+			}
 			m_phase_start = std::chrono::steady_clock::now();
 		} else if (m_world.Closed() || TimedOut(15000)) {
-			Fail("world", "world session timed out");
+			Fail(m_phase == Phase::WorldZoningConnect ? "zone_hop" : "world", "world session timed out");
 		}
 		return;
 	}
@@ -405,16 +494,21 @@ void HeadlessBot::TickWorld()
 		}
 	}
 
-	if (m_phase == Phase::EnterWorld && m_world.Closed() && m_zone_port == 0) {
-		Fail("enter_world", "world closed before zone info");
+	if (m_phase == Phase::WorldZoning && !m_zoning_enter_sent && ElapsedMs() > 1000) {
+		SendCrcAndEnter();
+		m_zoning_enter_sent = true;
+		Trace("sent zoning enter world after login");
+	}
+	if ((m_phase == Phase::EnterWorld || m_phase == Phase::WorldZoning) && m_world.Closed() && m_zone_port == 0) {
+		Fail(m_phase == Phase::WorldZoning ? "zone_hop" : "enter_world", "world closed before zone info");
 		return;
 	}
-	if (m_phase != Phase::ZoneConnect && TimedOut(m_phase == Phase::EnterWorld ? 90000 : 30000)) {
+	if (m_phase != Phase::ZoneConnect && TimedOut((m_phase == Phase::EnterWorld || m_phase == Phase::WorldZoning) ? 90000 : 30000)) {
 		Fail(m_step, "world step timed out");
 	}
 }
 
-void HeadlessBot::SendWorldLogin()
+void HeadlessBot::SendWorldLogin(bool zoning)
 {
 	LoginInfo info{};
 	std::string id = std::to_string(m_account_id);
@@ -423,9 +517,9 @@ void HeadlessBot::SendWorldLogin()
 	if (off + m_session_key.size() < sizeof(info.login_info)) {
 		memcpy(info.login_info + off, m_session_key.c_str(), m_session_key.size());
 	}
-	info.zoning = 0;
+	info.zoning = zoning ? 1 : 0;
 	m_world.Send(OP_SendLoginInfo, &info, sizeof(info));
-	Trace("sent world login info");
+	Trace(zoning ? "sent world zoning login info" : "sent world login info");
 }
 
 void HeadlessBot::HandleWorldPacket(const AppPacket &app)
@@ -471,12 +565,18 @@ void HeadlessBot::HandleWorldPacket(const AppPacket &app)
 		return;
 	}
 	if (app.opcode == OP_ZoneUnavail) {
-		Fail("enter_world", "zone unavailable");
+		Fail(m_phase == Phase::WorldZoning ? "zone_hop" : "enter_world", "zone unavailable");
 		return;
 	}
-	if (app.opcode == OP_ZoneServerInfo && m_phase == Phase::EnterWorld) {
+	if (m_phase == Phase::WorldZoning && app.opcode == OP_EnterWorld && !m_zoning_enter_sent) {
+		SendCrcAndEnter();
+		m_zoning_enter_sent = true;
+		Trace("sent zoning enter world");
+		return;
+	}
+	if (app.opcode == OP_ZoneServerInfo && (m_phase == Phase::EnterWorld || m_phase == Phase::WorldZoning)) {
 		if (app.payload.size() < sizeof(ZoneServerInfo_Struct)) {
-			Fail("enter_world", "short zone server info");
+			Fail(m_phase == Phase::WorldZoning ? "zone_hop" : "enter_world", "short zone server info");
 			return;
 		}
 		const auto *zsi = reinterpret_cast<const ZoneServerInfo_Struct *>(app.payload.data());
@@ -486,8 +586,11 @@ void HeadlessBot::HandleWorldPacket(const AppPacket &app)
 			m_zone_host = m_cfg.host;
 		}
 		m_world.Send(OP_WorldComplete, nullptr, 0);
-		FinishStep("enter_world");
+		if (m_phase == Phase::EnterWorld) {
+			FinishStep("enter_world");
+		}
 		BeginStep("zone_in");
+		ResetZoneHandshake();
 		m_phase = Phase::ZoneConnect;
 		m_world.Close();
 		if (!m_zone.Connect(m_zone_host, m_zone_port)) {
@@ -569,13 +672,19 @@ void HeadlessBot::TickZone()
 	AppPacket app;
 	while (m_zone.Pop(app)) {
 		HandleZonePacket(app);
-		if (m_done) {
+		if (m_done || m_phase == Phase::WorldZoningConnect) {
 			return;
 		}
 	}
 
 	if (m_phase == Phase::ZoneHandshake && TimedOut(30000)) {
 		Fail("zone_in", "zone handshake timed out");
+		return;
+	}
+	if (m_phase == Phase::ZoneChangeWait) {
+		if (m_zone.Closed() || TimedOut(90000)) {
+			Fail("zone_hop", "zone change to " + m_pending_zone + " timed out");
+		}
 		return;
 	}
 	if (m_phase == Phase::InZone) {
@@ -586,8 +695,7 @@ void HeadlessBot::TickZone()
 		}
 		double stayed = std::chrono::duration<double>(now - m_zone_start).count();
 		if (stayed >= m_cfg.duration_sec) {
-			FinishStep("stay");
-			BeginDisconnect();
+			FinishStay();
 		}
 		return;
 	}
@@ -616,6 +724,36 @@ void HeadlessBot::HandleZonePacket(const AppPacket &app)
 	if (app.opcode == OP_LogoutReply) {
 		m_logout_reply = true;
 	}
+	if (m_phase == Phase::ZoneChangeWait && app.opcode == OP_ZoneChange) {
+		if (app.payload.size() < sizeof(Titanium::structs::ZoneChange_Struct)) {
+			Fail("zone_hop", "short zone change reply");
+			return;
+		}
+		const auto *zc = reinterpret_cast<const Titanium::structs::ZoneChange_Struct *>(app.payload.data());
+		if (zc->success != 1) {
+			Fail("zone_hop", "zone change to " + m_pending_zone + " rejected, success " + std::to_string(zc->success));
+			return;
+		}
+		if (zc->zoneID != m_pending_zone_id) {
+			Fail("zone_hop", "zone change to " + m_pending_zone + " cancelled, server kept zone id " + std::to_string(zc->zoneID));
+			return;
+		}
+		HopResult hop;
+		hop.from_zone = m_result.zone;
+		hop.to_zone = m_pending_zone;
+		hop.ok = true;
+		m_result.hops.push_back(hop);
+		Trace("zone change accepted to " + m_pending_zone);
+		FinishStep("zone_hop");
+		m_zone.Close();
+		m_zone_port = 0;
+		m_phase = Phase::WorldZoningConnect;
+		m_phase_start = std::chrono::steady_clock::now();
+		if (!m_world.Connect(m_world_host.empty() ? m_cfg.host : m_world_host, m_cfg.world_port)) {
+			Fail("zone_hop", m_world.Error());
+		}
+		return;
+	}
 	if (m_phase == Phase::ZoneHandshake || m_phase == Phase::InZone) {
 		if (app.opcode == OP_PlayerProfile) {
 			m_seen_profile = true;
@@ -625,7 +763,17 @@ void HeadlessBot::HandleZonePacket(const AppPacket &app)
 		}
 		if (app.opcode == OP_NewZone && app.payload.size() >= 96) {
 			m_result.zone.assign(app.payload.data() + 64, strnlen(app.payload.data() + 64, 32));
-			if (!m_cfg.zone.empty() && m_result.zone != m_cfg.zone) {
+			if (app.payload.size() >= sizeof(Titanium::structs::NewZone_Struct)) {
+				const auto *nz = reinterpret_cast<const Titanium::structs::NewZone_Struct *>(app.payload.data());
+				m_zone_id = nz->zone_id;
+			} else {
+				m_zone_id = ZoneIdFromShortName(m_result.zone);
+			}
+			if (!m_pending_zone.empty() && m_result.zone != m_pending_zone) {
+				Fail("zone_in", "entered zone " + m_result.zone + " expected " + m_pending_zone);
+				return;
+			}
+			if (m_pending_zone.empty() && !m_cfg.zone.empty() && m_result.zone != m_cfg.zone) {
 				Fail("zone_in", "entered zone " + m_result.zone + " expected " + m_cfg.zone);
 				return;
 			}
@@ -677,7 +825,14 @@ void HeadlessBot::HandleZonePacket(const AppPacket &app)
 				memcpy(buf.data() + sizeof(ChannelMessage_Struct), msg, strlen(msg) + 1);
 				m_zone.Send(OP_ChannelMessage, buf.data(), buf.size());
 			}
-			Trace("zone ready");
+			RecordSpawnOrigin();
+			if (m_result.visited_zones.empty() || m_result.visited_zones.back() != m_result.zone) {
+				m_result.visited_zones.push_back(m_result.zone);
+			}
+			if (!ResolveZonePath()) {
+				return;
+			}
+			Trace("zone ready in " + m_result.zone);
 		}
 	}
 }
@@ -697,18 +852,48 @@ void HeadlessBot::ParseOwnSpawn(const AppPacket &app)
 			m_x = static_cast<float>(sp->x) / 8.0f;
 			m_y = static_cast<float>(sp->y) / 8.0f;
 			m_z = static_cast<float>(sp->z) / 8.0f;
-			Trace("own spawn id " + std::to_string(m_spawn_id));
+			if (m_move_seq == 0) {
+				RecordSpawnOrigin();
+			}
+			Trace("own spawn id " + std::to_string(m_spawn_id) + " at " + std::to_string(m_x) + "," + std::to_string(m_y));
 			return;
 		}
 	}
 }
 
+void HeadlessBot::RecordSpawnOrigin()
+{
+	m_spawn_x = m_x;
+	m_spawn_y = m_y;
+	m_spawn_z = m_z;
+	m_have_spawn_origin = true;
+	m_walk_dir = 1.0f;
+	m_walk_max_dist = 0;
+	m_result.spawn_x = m_x;
+	m_result.spawn_y = m_y;
+	m_result.spawn_z = m_z;
+}
+
 void HeadlessBot::SendPosition()
 {
+	if (!m_have_spawn_origin) {
+		RecordSpawnOrigin();
+	}
 	m_x += m_walk_dir * 1.0f;
-	if (m_x > 20.0f || m_x < -20.0f) {
+	const float delta = m_cfg.walk_delta > 0 ? m_cfg.walk_delta : 20.0f;
+	if (m_x > m_spawn_x + delta || m_x < m_spawn_x - delta) {
 		m_walk_dir = -m_walk_dir;
 	}
+	const float dx = m_x - m_spawn_x;
+	const float dy = m_y - m_spawn_y;
+	const float dist = std::sqrt(dx * dx + dy * dy);
+	if (dist > m_walk_max_dist) {
+		m_walk_max_dist = dist;
+	}
+	m_result.walk_max_dist = m_walk_max_dist;
+	m_result.final_x = m_x;
+	m_result.final_y = m_y;
+	m_result.final_z = m_z;
 	Titanium::structs::PlayerPositionUpdateClient_Struct upd{};
 	upd.spawn_id = m_spawn_id;
 	upd.sequence = ++m_move_seq;
@@ -717,6 +902,110 @@ void HeadlessBot::SendPosition()
 	upd.z_pos = m_z;
 	upd.heading = 0;
 	m_zone.Send(OP_ClientUpdate, &upd, sizeof(upd));
+}
+
+void HeadlessBot::ResetZoneHandshake()
+{
+	m_sent_req_new_zone = false;
+	m_sent_req_spawn = false;
+	m_echoed_exp = false;
+	m_sent_ready = false;
+	m_seen_profile = false;
+	m_spawn_id = 0;
+	m_have_spawn_origin = false;
+	m_move_seq = 0;
+	m_logout_sent = false;
+	m_logout_reply = false;
+	m_zoning_enter_sent = false;
+}
+
+bool HeadlessBot::ResolveZonePath()
+{
+	if (!m_path.empty()) {
+		if (m_path_index < m_path.size() && m_path[m_path_index] != m_result.zone) {
+			Fail("zone_in", "entered zone " + m_result.zone + " expected " + m_path[m_path_index]);
+			return false;
+		}
+		return true;
+	}
+	if (!m_cfg.zones.empty()) {
+		m_path = m_cfg.zones;
+		if (m_path.front() != m_result.zone) {
+			m_path.insert(m_path.begin(), m_result.zone);
+		}
+		m_path_index = 0;
+		return true;
+	}
+	if (m_cfg.hops > 0) {
+		m_path = DefaultPathFrom(m_result.zone, m_cfg.hops);
+		if (static_cast<int>(m_path.size()) < m_cfg.hops + 1) {
+			Fail("zone_in", "no default Classic path of " + std::to_string(m_cfg.hops) + " hops from " + m_result.zone);
+			return false;
+		}
+		m_path_index = 0;
+		Trace("default zone path hops " + std::to_string(m_cfg.hops));
+		return true;
+	}
+	m_path = {m_result.zone};
+	m_path_index = 0;
+	return true;
+}
+
+bool HeadlessBot::HasNextHop() const
+{
+	return m_path_index + 1 < m_path.size();
+}
+
+std::string HeadlessBot::NextHopZone() const
+{
+	if (!HasNextHop()) {
+		return {};
+	}
+	return m_path[m_path_index + 1];
+}
+
+void HeadlessBot::FinishStay()
+{
+	FinishStep("stay");
+	m_result.final_x = m_x;
+	m_result.final_y = m_y;
+	m_result.final_z = m_z;
+	m_result.walk_max_dist = m_walk_max_dist;
+	if (HasNextHop()) {
+		BeginZoneHop();
+		return;
+	}
+	BeginDisconnect();
+}
+
+void HeadlessBot::BeginZoneHop()
+{
+	m_pending_zone = NextHopZone();
+	m_pending_zone_id = ZoneIdFromShortName(m_pending_zone);
+	if (m_pending_zone.empty() || m_pending_zone_id == 0) {
+		Fail("zone_hop", "unknown next zone " + m_pending_zone);
+		return;
+	}
+	++m_path_index;
+	BeginStep("zone_hop");
+	m_phase = Phase::ZoneChangeWait;
+	m_phase_start = std::chrono::steady_clock::now();
+	SendZoneChange(m_pending_zone_id);
+}
+
+void HeadlessBot::SendZoneChange(uint16_t zone_id)
+{
+	Titanium::structs::ZoneChange_Struct zc{};
+	strncpy(zc.char_name, m_cfg.character.c_str(), sizeof(zc.char_name) - 1);
+	zc.zoneID = zone_id;
+	zc.instanceID = 0;
+	zc.y = m_y;
+	zc.x = m_x;
+	zc.z = m_z;
+	zc.zone_reason = 0;
+	zc.success = 0;
+	m_zone.Send(OP_ZoneChange, &zc, sizeof(zc));
+	Trace("requested zone change to " + m_pending_zone + " id " + std::to_string(zone_id));
 }
 
 void HeadlessBot::BeginDisconnect()

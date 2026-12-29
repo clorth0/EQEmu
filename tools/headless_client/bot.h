@@ -17,7 +17,10 @@ struct BotConfig {
 	std::string character;
 	std::string server_name;
 	std::string zone; // expected zone short name; empty accepts whatever world sends
+	std::vector<std::string> zones; // optional visit list; empty stays in the spawn zone
+	int hops = 0; // used when zones is empty; 0 keeps the original single-zone stay
 	int duration_sec = 30;
+	float walk_delta = 20.0f;
 	bool send_who = false;
 	bool send_say = false;
 	bool verbose = false;
@@ -29,10 +32,26 @@ struct StepResult {
 	std::string error;
 };
 
+struct HopResult {
+	std::string from_zone;
+	std::string to_zone;
+	bool ok = false;
+	std::string error;
+};
+
 struct BotResult {
 	std::string account;
 	std::string character;
 	std::string zone;
+	std::vector<std::string> visited_zones;
+	std::vector<HopResult> hops;
+	float spawn_x = 0;
+	float spawn_y = 0;
+	float spawn_z = 0;
+	float final_x = 0;
+	float final_y = 0;
+	float final_z = 0;
+	float walk_max_dist = 0;
 	bool ok = false;
 	std::string error;
 	std::map<std::string, StepResult> steps;
@@ -64,6 +83,9 @@ private:
 		ZoneConnect,
 		ZoneHandshake,
 		InZone,
+		ZoneChangeWait,
+		WorldZoningConnect,
+		WorldZoning,
 		Disconnect,
 		Done,
 		Failed
@@ -85,12 +107,20 @@ private:
 	void SendLogin();
 	void SendServerListRequest();
 	void SendPlay(uint32_t server_id);
-	void SendWorldLogin();
+	void SendWorldLogin(bool zoning);
 	void SendCrcAndEnter();
 	void SendCharCreate();
 	void SendZoneEntry();
 	void SendPosition();
 	void BeginDisconnect();
+	void BeginZoneHop();
+	void SendZoneChange(uint16_t zone_id);
+	void ResetZoneHandshake();
+	void RecordSpawnOrigin();
+	void FinishStay();
+	bool ResolveZonePath();
+	bool HasNextHop() const;
+	std::string NextHopZone() const;
 
 	bool ParseServerList(const AppPacket &app);
 	bool ParseLoginAccepted(const AppPacket &app);
@@ -123,13 +153,24 @@ private:
 	bool m_echoed_exp = false;
 	bool m_sent_ready = false;
 	bool m_seen_profile = false;
+	bool m_zoning_enter_sent = false;
 	uint16_t m_spawn_id = 0;
+	uint16_t m_zone_id = 0;
 	float m_x = 0;
 	float m_y = 0;
 	float m_z = 0;
+	float m_spawn_x = 0;
+	float m_spawn_y = 0;
+	float m_spawn_z = 0;
+	bool m_have_spawn_origin = false;
 	float m_walk_dir = 1;
+	float m_walk_max_dist = 0;
 	uint16_t m_move_seq = 0;
 	bool m_logout_sent = false;
 	bool m_logout_reply = false;
 	std::chrono::steady_clock::time_point m_disconnect_start{};
+	std::vector<std::string> m_path;
+	size_t m_path_index = 0;
+	std::string m_pending_zone;
+	uint16_t m_pending_zone_id = 0;
 };
