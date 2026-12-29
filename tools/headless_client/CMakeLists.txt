@@ -5,6 +5,8 @@ add_executable(headless_client
 	crypt.cpp
 	main.cpp
 	session.cpp
+	zone_points.cpp
+	water_zone.cpp
 )
 
 target_include_directories(headless_client PRIVATE ${CMAKE_SOURCE_DIR})

@@ -4,7 +4,8 @@
 #
 # Checks:
 #   1. Walk moves the saved character position in qeynos (spawn x is about -510).
-#   2. --zones qeynos,qeynos2,qeytoqrg visits each zone and disconnects cleanly.
+#   2. --zones qeynos,qeynos2,qeytoqrg walks to each zone line, visits each zone,
+#      logs no MQZone/CheatDetected/Closest zone point lines, and disconnects cleanly.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 export HEADLESS_MAX_PLAYERS=1

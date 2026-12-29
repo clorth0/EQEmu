@@ -77,6 +77,8 @@ Useful flags:
 | `--zones` | Comma-separated zone short names to visit in order |
 | `--hops` | Number of zone changes along the default Classic path when `--zones` is omitted |
 | `--walk-delta` | Walk bound around the zone-in spawn, default 20 units |
+| `--db-host` / `--db-port` / `--db-user` / `--db-password` / `--db-name` | Database used to look up `zone_points` before a hop |
+| `--maps-dir` | Maps directory. If `water/<zone>.wtr` is present, the client walks into that zone-line region before requesting the hop |
 | `--server` | World long name; default is the first server in the list |
 | `--json` | Write the summary |
 | `--who` / `--say` | Optional chat after zone-in |
@@ -85,7 +87,7 @@ Each bot logs in, selects a world, creates a Human warrior named from the bot in
 
 The walk is relative to the position recorded at zone-in. South Qeynos spawn x is about -510, so an absolute ±20 bound never left the spawn tile.
 
-`--zones` is the visit list. After the stay in the current zone the client sends Titanium `OP_ZoneChange` (`0x5dd8`) to the zone server, waits for a success reply, reconnects to world with `zoning=1`, and follows the `OP_ZoneServerInfo` address the same way as the first zone-in. `--hops N` builds a short Classic adjacency path from the zone the character actually entered. From `qeynos` that default path is `qeynos` → `qeynos2` → `qeytoqrg`: South Qeynos connects to North Qeynos, and North Qeynos connects to the Qeynos Hills. `qeynos` is not adjacent to `qeytoqrg`, and `highpass` is not adjacent to the Qeynos Hills. Each hop target must already be running, or a launcher must be connected so world can boot it. A rejected or cancelled hop fails the bot with a `zone_hop` error.
+`--zones` is the visit list. After the stay in the current zone the client looks up `zone_points` rows in that zone whose `target_zone_id` is the next zone, walks in a straight line toward the closest real point with `OP_ClientUpdate`. If `--maps-dir` has a water map, it continues into the zone-line region within 200 units of that point. Only then does it send Titanium `OP_ZoneChange` (`0x5dd8`). The request uses the position at the zone line, the same way a real client crossing a zone line does. It then waits for a success reply, reconnects to world with `zoning=1`, and follows the `OP_ZoneServerInfo` address the same way as the first zone-in. `--hops N` builds a short Classic adjacency path from the zone the character actually entered. From `qeynos` that default path is `qeynos` → `qeynos2` → `qeytoqrg`: South Qeynos connects to North Qeynos, and North Qeynos connects to the Qeynos Hills. `qeynos` is not adjacent to `qeytoqrg`, and `highpass` is not adjacent to the Qeynos Hills. Each hop target must already be running, or a launcher must be connected so world can boot it. If world replies `ZoneNotReady` (`success -1`) because a prior dynamic zone is still inside its idle shutdown window, the client waits and retries. A rejected or cancelled hop fails the bot with a `zone_hop` error.
 
 If neither `--zones` nor `--hops` is set, the client stays in the spawn zone. That keeps `perf/run-player-load.sh` on one zone process.
 
@@ -123,6 +125,6 @@ All 1, 10, and 50 bots completed login, world, character, zone-in, the 300 secon
 This expects a server that is already running, or it calls the load harness with one bot and a short duration. The smoke run checks two things against the private harness server:
 
 1. After a 12 second stay in `qeynos`, `walk_max_dist` is at least 10 and the saved `character_data` position is at least 5 units from the zone-in spawn. Spawn x in South Qeynos is far from 0, so this fails if the walk still uses an absolute ±20 bound.
-2. A second login with `--zones qeynos,qeynos2,qeytoqrg` visits those three zones, completes zone-in in each, and disconnects cleanly.
+2. A second login with `--zones qeynos,qeynos2,qeytoqrg` walks to each zone line, visits those three zones, completes zone-in in each, and disconnects cleanly. The hop check fails if any zone log contains `MQZone`, `CheatDetected`, or `Closest zone point`.
 
-The hop zones must be booted. The smoke harness starts `qeynos`, `qeynos2`, and `qeytoqrg`. It does not run in GitHub CI, because CI has no game database.
+The hop zones must be booted. The smoke harness starts `qeynos`, `qeynos2`, and `qeytoqrg`. The PEQ `zone_points` rows for that path have real coordinates, so the walk-to-line path is exercised. It does not run in GitHub CI, because CI has no game database.

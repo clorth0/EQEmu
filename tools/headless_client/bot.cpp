@@ -248,6 +248,7 @@ void HeadlessBot::Tick()
 	case Phase::ZoneConnect:
 	case Phase::ZoneHandshake:
 	case Phase::InZone:
+	case Phase::WalkToZoneLine:
 	case Phase::ZoneChangeWait:
 	case Phase::Disconnect:
 		TickZone();
@@ -682,8 +683,29 @@ void HeadlessBot::TickZone()
 		Fail("zone_in", "zone handshake timed out");
 		return;
 	}
+	if (m_phase == Phase::WalkToZoneLine) {
+		auto now = std::chrono::steady_clock::now();
+		if (now - m_last_move > std::chrono::milliseconds(500)) {
+			StepTowardZonePoint();
+			m_last_move = now;
+		}
+		if (TimedOut(180000)) {
+			Fail("zone_hop", "walk to zone line for " + m_pending_zone + " timed out");
+		}
+		return;
+	}
 	if (m_phase == Phase::ZoneChangeWait) {
-		if (m_zone.Closed() || TimedOut(90000)) {
+		auto now = std::chrono::steady_clock::now();
+		if (m_zone_retry_at.time_since_epoch().count() != 0 && now >= m_zone_retry_at) {
+			m_zone_retry_at = {};
+			SendZoneChange(m_pending_zone_id);
+			Trace("retrying zone change to " + m_pending_zone);
+		}
+		if (now - m_last_move > std::chrono::milliseconds(500)) {
+			SendPositionUpdate();
+			m_last_move = now;
+		}
+		if (m_zone.Closed() || TimedOut(180000)) {
 			Fail("zone_hop", "zone change to " + m_pending_zone + " timed out");
 		}
 		return;
@@ -732,6 +754,14 @@ void HeadlessBot::HandleZonePacket(const AppPacket &app)
 		}
 		const auto *zc = reinterpret_cast<const Titanium::structs::ZoneChange_Struct *>(app.payload.data());
 		if (zc->success != 1) {
+			// ZoneNotReady (-1): world could not boot the target yet, often because
+			// a prior dynamic zone is still inside its idle shutdown window.
+			if (zc->success == -1 && m_zone_boot_retries < 20) {
+				++m_zone_boot_retries;
+				m_zone_retry_at = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+				Trace("zone " + m_pending_zone + " not ready, retry " + std::to_string(m_zone_boot_retries));
+				return;
+			}
 			Fail("zone_hop", "zone change to " + m_pending_zone + " rejected, success " + std::to_string(zc->success));
 			return;
 		}
@@ -875,6 +905,21 @@ void HeadlessBot::RecordSpawnOrigin()
 	m_result.spawn_z = m_z;
 }
 
+void HeadlessBot::SendPositionUpdate()
+{
+	m_result.final_x = m_x;
+	m_result.final_y = m_y;
+	m_result.final_z = m_z;
+	Titanium::structs::PlayerPositionUpdateClient_Struct upd{};
+	upd.spawn_id = m_spawn_id;
+	upd.sequence = ++m_move_seq;
+	upd.x_pos = m_x;
+	upd.y_pos = m_y;
+	upd.z_pos = m_z;
+	upd.heading = 0;
+	m_zone.Send(OP_ClientUpdate, &upd, sizeof(upd));
+}
+
 void HeadlessBot::SendPosition()
 {
 	if (!m_have_spawn_origin) {
@@ -892,17 +937,117 @@ void HeadlessBot::SendPosition()
 		m_walk_max_dist = dist;
 	}
 	m_result.walk_max_dist = m_walk_max_dist;
-	m_result.final_x = m_x;
-	m_result.final_y = m_y;
-	m_result.final_z = m_z;
-	Titanium::structs::PlayerPositionUpdateClient_Struct upd{};
-	upd.spawn_id = m_spawn_id;
-	upd.sequence = ++m_move_seq;
-	upd.x_pos = m_x;
-	upd.y_pos = m_y;
-	upd.z_pos = m_z;
-	upd.heading = 0;
-	m_zone.Send(OP_ClientUpdate, &upd, sizeof(upd));
+	SendPositionUpdate();
+}
+
+float HeadlessBot::ZonePointDistance() const
+{
+	if (!m_have_zone_point || m_zone_point.wildcard) {
+		return 0;
+	}
+	const float dx = m_zone_point.x - m_x;
+	const float dy = m_zone_point.y - m_y;
+	return std::sqrt(dx * dx + dy * dy);
+}
+
+float HeadlessBot::ZonePointArriveRadius() const
+{
+	// ZONEPOINT_ZONE_RANGE is 40000 (200^2), but a loaded water map also
+	// requires the client to stand inside the zone-line region. Walk onto
+	// the zone_points coordinate rather than stopping at the 200 unit edge.
+	float radius = 2.0f;
+	if (m_zone_point.buffer > 0 && m_zone_point.buffer < radius) {
+		radius = m_zone_point.buffer;
+	}
+	return radius;
+}
+
+bool HeadlessBot::PickZonePoint(std::string &error)
+{
+	std::vector<ZonePointTarget> points;
+	if (!LoadZonePoints(m_cfg.db, m_result.zone, m_pending_zone_id, points, error)) {
+		return false;
+	}
+	const ZonePointTarget *best = nullptr;
+	float best_dist = 0;
+	for (const auto &zp : points) {
+		if (zp.wildcard) {
+			m_zone_point = zp;
+			m_have_zone_point = true;
+			return true;
+		}
+		const float dx = zp.x - m_x;
+		const float dy = zp.y - m_y;
+		const float dist = std::sqrt(dx * dx + dy * dy);
+		if (!best || dist < best_dist) {
+			best = &zp;
+			best_dist = dist;
+		}
+	}
+	if (!best) {
+		error = "no usable zone point from " + m_result.zone + " to " + m_pending_zone;
+		return false;
+	}
+	m_zone_point = *best;
+	m_have_zone_point = true;
+	m_water.Load(m_cfg.maps_dir, m_result.zone);
+	if (m_water.Loaded()) {
+		float zx = m_zone_point.x;
+		float zy = m_zone_point.y;
+		float zz = m_zone_point.z;
+		if (!m_water.FindZoneLineNear(m_zone_point.x, m_zone_point.y, m_zone_point.z, 200.0f, zx, zy, zz)) {
+			error = "no water-map zone line within 200 units of zone point for " + m_pending_zone;
+			return false;
+		}
+		m_zone_point.x = zx;
+		m_zone_point.y = zy;
+		m_zone_point.z = zz;
+		Trace("water-map zone line at " + std::to_string(zx) + "," + std::to_string(zy) + "," + std::to_string(zz));
+	}
+	return true;
+}
+
+void HeadlessBot::StepTowardZonePoint()
+{
+	if (!m_have_zone_point) {
+		Fail("zone_hop", "missing zone point for " + m_pending_zone);
+		return;
+	}
+	if (m_zone_point.wildcard || ZonePointDistance() <= ZonePointArriveRadius() || m_zone_line_ready) {
+		if (!m_zone_point.wildcard) {
+			m_x = m_zone_point.x;
+			m_y = m_zone_point.y;
+			m_z = m_zone_point.z;
+		}
+		SendPositionUpdate();
+		if (!m_zone_line_ready) {
+			// Let the zone apply this position before OP_ZoneChange.
+			m_zone_line_ready = true;
+			Trace("at zone line for " + m_pending_zone + " dist " + std::to_string(ZonePointDistance()));
+			return;
+		}
+		m_phase = Phase::ZoneChangeWait;
+		m_phase_start = std::chrono::steady_clock::now();
+		m_zone_boot_retries = 0;
+		m_zone_retry_at = {};
+		SendZoneChange(m_pending_zone_id);
+		return;
+	}
+	const float dx = m_zone_point.x - m_x;
+	const float dy = m_zone_point.y - m_y;
+	const float dz = m_zone_point.z - m_z;
+	const float dist = std::sqrt(dx * dx + dy * dy);
+	const float step = 15.0f; // 30 units/sec at the 500 ms tick
+	if (dist <= step) {
+		m_x = m_zone_point.x;
+		m_y = m_zone_point.y;
+		m_z = m_zone_point.z;
+	} else {
+		m_x += dx / dist * step;
+		m_y += dy / dist * step;
+		m_z += dz / dist * step;
+	}
+	SendPositionUpdate();
 }
 
 void HeadlessBot::ResetZoneHandshake()
@@ -918,6 +1063,10 @@ void HeadlessBot::ResetZoneHandshake()
 	m_logout_sent = false;
 	m_logout_reply = false;
 	m_zoning_enter_sent = false;
+	m_have_zone_point = false;
+	m_zone_line_ready = false;
+	m_zone_boot_retries = 0;
+	m_zone_retry_at = {};
 }
 
 bool HeadlessBot::ResolveZonePath()
@@ -989,9 +1138,20 @@ void HeadlessBot::BeginZoneHop()
 	}
 	++m_path_index;
 	BeginStep("zone_hop");
-	m_phase = Phase::ZoneChangeWait;
+	std::string error;
+	if (!PickZonePoint(error)) {
+		Fail("zone_hop", error);
+		return;
+	}
+	m_have_zone_point = true;
+	m_phase = Phase::WalkToZoneLine;
 	m_phase_start = std::chrono::steady_clock::now();
-	SendZoneChange(m_pending_zone_id);
+	m_last_move = m_phase_start;
+	m_zone_line_ready = false;
+	Trace("walking to zone line for " + m_pending_zone + " at "
+		+ std::to_string(m_zone_point.x) + "," + std::to_string(m_zone_point.y)
+		+ " dist " + std::to_string(ZonePointDistance()));
+	StepTowardZonePoint();
 }
 
 void HeadlessBot::SendZoneChange(uint16_t zone_id)
@@ -1006,7 +1166,8 @@ void HeadlessBot::SendZoneChange(uint16_t zone_id)
 	zc.zone_reason = 0;
 	zc.success = 0;
 	m_zone.Send(OP_ZoneChange, &zc, sizeof(zc));
-	Trace("requested zone change to " + m_pending_zone + " id " + std::to_string(zone_id));
+	Trace("requested zone change to " + m_pending_zone + " id " + std::to_string(zone_id)
+		+ " at " + std::to_string(m_x) + "," + std::to_string(m_y));
 }
 
 void HeadlessBot::BeginDisconnect()

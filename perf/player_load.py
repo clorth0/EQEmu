@@ -247,6 +247,22 @@ def run_bots(
         cmd.extend(extra)
     elif ZONE:
         cmd.extend(["--zone", ZONE])
+    cmd.extend(
+        [
+            "--db-host",
+            "127.0.0.1",
+            "--db-port",
+            str(harness.DB_PORT),
+            "--db-user",
+            harness.DB_USER,
+            "--db-password",
+            harness.DB_PASS,
+            "--db-name",
+            harness.DB_NAME,
+            "--maps-dir",
+            str(harness.SERVER / "maps"),
+        ]
+    )
     log(f"running headless_client count={count} duration={duration} extra={extra or []}")
     proc = subprocess.run(cmd, text=True, capture_output=True)
     summary = {}
@@ -305,6 +321,20 @@ def verify_walk(summary: dict) -> dict:
     }
 
 
+def zone_log_violations(zones: list[str]) -> list[str]:
+    hits = []
+    needles = ("MQZone", "CheatDetected", "Closest zone point")
+    for zone in zones:
+        path = harness.OUT / "logs" / f"headless-{zone}.log"
+        if not path.exists():
+            hits.append(f"missing zone log {path.name}")
+            continue
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if any(n in line for n in needles):
+                hits.append(f"{zone}: {line.strip()}")
+    return hits
+
+
 def verify_hops(summary: dict, zone_list: str) -> dict:
     expected = [z.strip() for z in zone_list.split(",") if z.strip()]
     bots = summary.get("bots") or []
@@ -312,7 +342,8 @@ def verify_hops(summary: dict, zone_list: str) -> dict:
         return {"ok": False, "error": "no bot rows in hop summary", "expected": expected}
     bot = bots[0]
     visited = bot.get("visited_zones") or []
-    ok = bool(bot.get("ok")) and visited == expected
+    violations = zone_log_violations(expected)
+    ok = bool(bot.get("ok")) and visited == expected and not violations
     return {
         "ok": ok,
         "expected": expected,
@@ -320,6 +351,7 @@ def verify_hops(summary: dict, zone_list: str) -> dict:
         "final_zone": bot.get("zone"),
         "error": bot.get("error"),
         "client_ok": bot.get("ok"),
+        "cheat_or_zoneline_warnings": violations,
     }
 
 
@@ -396,6 +428,14 @@ def main() -> int:
         time.sleep(2)
 
         create_accounts(bindir, max(points), password)
+        if smoke:
+            # A previous hop run leaves the character in the last zone. Put it
+            # back in South Qeynos so the walk check still starts from spawn.
+            harness.sql(
+                "UPDATE character_data SET zone_id=1, zone_instance=0, x=-510, y=57, z=3.75 "
+                "WHERE name='Hcxqaa'",
+                harness.DB_NAME,
+            )
 
         for n in points:
             if n == 0:

@@ -1,6 +1,8 @@
 #pragma once
 
 #include "session.h"
+#include "water_zone.h"
+#include "zone_points.h"
 
 #include <chrono>
 #include <cstdint>
@@ -21,6 +23,8 @@ struct BotConfig {
 	int hops = 0; // used when zones is empty; 0 keeps the original single-zone stay
 	int duration_sec = 30;
 	float walk_delta = 20.0f;
+	ZonePointDb db;
+	std::string maps_dir;
 	bool send_who = false;
 	bool send_say = false;
 	bool verbose = false;
@@ -83,6 +87,7 @@ private:
 		ZoneConnect,
 		ZoneHandshake,
 		InZone,
+		WalkToZoneLine,
 		ZoneChangeWait,
 		WorldZoningConnect,
 		WorldZoning,
@@ -115,6 +120,11 @@ private:
 	void BeginDisconnect();
 	void BeginZoneHop();
 	void SendZoneChange(uint16_t zone_id);
+	void SendPositionUpdate();
+	void StepTowardZonePoint();
+	bool PickZonePoint(std::string &error);
+	float ZonePointDistance() const;
+	float ZonePointArriveRadius() const;
 	void ResetZoneHandshake();
 	void RecordSpawnOrigin();
 	void FinishStay();
@@ -173,4 +183,10 @@ private:
 	size_t m_path_index = 0;
 	std::string m_pending_zone;
 	uint16_t m_pending_zone_id = 0;
+	ZonePointTarget m_zone_point{};
+	WaterZoneMap m_water;
+	bool m_have_zone_point = false;
+	bool m_zone_line_ready = false;
+	int m_zone_boot_retries = 0;
+	std::chrono::steady_clock::time_point m_zone_retry_at{};
 };

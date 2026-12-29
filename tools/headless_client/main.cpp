@@ -29,6 +29,12 @@ void Usage()
 		<< "  --zones LIST         comma-separated zones to visit, e.g. qeynos,qeynos2,qeytoqrg\n"
 		<< "  --hops N             zone hops along the default Classic path (default 0)\n"
 		<< "  --walk-delta N       walk bound around spawn, in units (default 20)\n"
+		<< "  --db-host HOST       zone_points database host (default 127.0.0.1)\n"
+		<< "  --db-port N          zone_points database port (default 3306)\n"
+		<< "  --db-user USER       zone_points database user\n"
+		<< "  --db-password PASS   zone_points database password\n"
+		<< "  --db-name NAME       zone_points database name\n"
+		<< "  --maps-dir PATH      maps directory with water/*.wtr for zone-line arrival\n"
 		<< "  --server NAME        world long name; default is the first listed\n"
 		<< "  --json PATH          write summary JSON\n"
 		<< "  --who                send /who after zone-in\n"
@@ -120,6 +126,18 @@ std::string JsonEscape(const std::string &s)
 			base.hops = std::atoi(need("--hops"));
 		} else if (a == "--walk-delta") {
 			base.walk_delta = static_cast<float>(std::atof(need("--walk-delta")));
+		} else if (a == "--db-host") {
+			base.db.host = need("--db-host");
+		} else if (a == "--db-port") {
+			base.db.port = std::atoi(need("--db-port"));
+		} else if (a == "--db-user") {
+			base.db.user = need("--db-user");
+		} else if (a == "--db-password") {
+			base.db.password = need("--db-password");
+		} else if (a == "--db-name") {
+			base.db.name = need("--db-name");
+		} else if (a == "--maps-dir") {
+			base.maps_dir = need("--maps-dir");
 		} else if (a == "--server") {
 			base.server_name = need("--server");
 		} else if (a == "--json") {
